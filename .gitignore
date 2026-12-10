@@ -16,6 +16,7 @@ data/
 *.jpeg
 *.csv
 *.json
+tp_python.py
 .DS_Store
 
 
