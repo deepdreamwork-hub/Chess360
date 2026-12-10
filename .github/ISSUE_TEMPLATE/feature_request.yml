@@ -1,0 +1,17 @@
+name: Propuesta
+description: Sugiere una función para Chess360
+labels: ["enhancement"]
+body:
+  - type: textarea
+    attributes:
+      label: Problema
+      description: Qué necesidad quieres resolver.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Propuesta
+      description: Comportamiento esperado y ejemplos.
+    validations:
+      required: true
+

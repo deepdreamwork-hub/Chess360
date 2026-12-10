@@ -1,0 +1,25 @@
+name: Reportar error
+description: Informa de un fallo reproducible
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: Descripción
+      description: Qué ocurrió y qué esperabas.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Pasos
+      description: Comandos o acciones para reproducirlo.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Sistema operativo
+      placeholder: Ubuntu 24.04
+  - type: textarea
+    attributes:
+      label: Registro
+      description: Mensaje de error, sin tokens ni datos personales.
+

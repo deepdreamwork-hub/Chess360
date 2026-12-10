@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chess360"
+version = "0.1.0"
+description = "Analisis local de partidas de ajedrez con Streamlit, Plotly y Stockfish opcional"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "GPL-3.0-only"}
+authors = [
+  {name = "Alexandre"}
+]
+dependencies = [
+  "python-chess>=1.999",
+  "numpy>=1.26",
+  "matplotlib>=3.8",
+  "streamlit>=1.40",
+  "plotly>=5.24",
+  "pandas>=2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+chess360 = "src.chess360.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
