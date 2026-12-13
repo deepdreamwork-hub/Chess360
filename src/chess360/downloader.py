@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def _safe_username(username: str) -> str:
@@ -25,8 +30,144 @@ def _http_get(url: str, accept: str = "application/json") -> bytes:
             "User-Agent": "Chess360/1.0 (+local chess analysis)",
         },
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return response.read()
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read()
+        except (urllib.error.URLError, socket.gaierror) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            is_temporary_dns_error = (
+                isinstance(reason, socket.gaierror)
+                and reason.errno == socket.EAI_AGAIN
+            )
+            if not is_temporary_dns_error:
+                raise
+            if attempt == 2:
+                raise RuntimeError(
+                    "No se pudo resolver el servidor de la API tras 3 intentos; "
+                    "comprueba la conexión o el DNS. Este error no confirma que "
+                    "el usuario sea inválido."
+                ) from exc
+            time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError("No se pudo completar la solicitud HTTP.")
+
+
+def _http_json(url: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(_http_get(url).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"No se pudo consultar la API pública: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("La API pública devolvió una respuesta JSON inesperada.")
+    return payload
+
+
+def fetch_player_stats(site: str, username: str) -> dict[str, Any]:
+    """Obtiene perfil y estadísticas públicas sin descargar partidas."""
+    username = username.strip()
+    if not username:
+        raise ValueError("El nombre de usuario no puede estar vacío.")
+    normalized = site.strip().lower().replace("https://", "").replace(
+        "http://", ""
+    ).strip("/")
+    encoded_username = urllib.parse.quote(username.lower(), safe="")
+
+    if normalized.startswith("chess.com"):
+        base_url = f"https://api.chess.com/pub/player/{encoded_username}"
+        profile = _http_json(base_url)
+        stats = _http_json(f"{base_url}/stats")
+        modality_names = {
+            "chess_bullet": "bala",
+            "chess_blitz": "blitz",
+            "chess_rapid": "rapida",
+            "chess_daily": "correspondencia",
+            "chess960_daily": "chess960_correspondencia",
+        }
+        modalities = {}
+        for key, label in modality_names.items():
+            data = stats.get(key)
+            if not isinstance(data, dict):
+                continue
+            last = data.get("last") or {}
+            best = data.get("best") or {}
+            record = data.get("record") or {}
+            modalities[label] = {
+                "rating": last.get("rating"),
+                "peak_rating": best.get("rating"),
+                "games": sum(
+                    record.get(result, 0) or 0
+                    for result in ("win", "loss", "draw")
+                ),
+                "wins": record.get("win"),
+                "losses": record.get("loss"),
+                "draws": record.get("draw"),
+            }
+        country_url = profile.get("country") or ""
+        return {
+            "plataforma": "chess.com",
+            "usuario": profile.get("username", username),
+            "nombre": profile.get("name"),
+            "url": profile.get("url")
+            or f"https://www.chess.com/member/{encoded_username}",
+            "pais": country_url.rstrip("/").rsplit("/", 1)[-1] or None,
+            "modalidades": modalities,
+        }
+
+    if normalized.startswith("lichess"):
+        base_url = f"https://lichess.org/api/user/{encoded_username}"
+        profile = _http_json(base_url)
+        modality_names = {
+            "bullet": "bala",
+            "blitz": "blitz",
+            "rapid": "rapida",
+            "classical": "clasica",
+            "correspondence": "correspondencia",
+            "ultraBullet": "ultrarrapida",
+        }
+        modalities = {}
+        for key, label in modality_names.items():
+            data = (profile.get("perfs") or {}).get(key)
+            if not isinstance(data, dict):
+                continue
+            modalities[label] = {
+                "rating": data.get("rating"),
+                "peak_rating": None,
+                "games": data.get("games"),
+                "wins": None,
+                "losses": None,
+                "draws": None,
+            }
+        count = profile.get("count") or {}
+        profile_info = profile.get("profile") or {}
+        return {
+            "plataforma": "lichess",
+            "usuario": profile.get("username", username),
+            "nombre": profile_info.get("realName"),
+            "url": f"https://lichess.org/@/{encoded_username}",
+            "pais": profile_info.get("country"),
+            "record_global": {
+                "games": count.get("all"),
+                "wins": count.get("win"),
+                "losses": count.get("loss"),
+                "draws": count.get("draw"),
+            },
+            "modalidades": modalities,
+        }
+
+    raise ValueError("Sitio no soportado. Usa lichess.com o chess.com")
+
+
+def _utc_millis(value: datetime, timezone_name: str) -> str:
+    try:
+        user_timezone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Zona horaria IANA no válida: {timezone_name}") from exc
+    localized = (
+        value.replace(tzinfo=user_timezone)
+        if value.tzinfo is None
+        else value.astimezone(user_timezone)
+    )
+    return str(int(localized.timestamp() * 1000))
 
 
 def _months_from(start: datetime, end: datetime) -> list[tuple[int, int]]:
@@ -47,6 +188,7 @@ def download_lichess(
     destination: str | Path,
     since: datetime | None = None,
     until: datetime | None = None,
+    timezone_name: str = "UTC",
 ) -> Path:
     username = _safe_username(username)
     destination = Path(destination)
@@ -55,7 +197,6 @@ def download_lichess(
     output = destination / f"lichess_{username}_{stamp}.pgn"
 
     params = {
-        "rated": "false",
         "perfType": "ultraBullet,bullet,blitz,rapid,classical",
         "clocks": "true",
         "evals": "true",
@@ -63,9 +204,9 @@ def download_lichess(
         "moves": "true",
     }
     if since is not None:
-        params["since"] = str(int(since.timestamp() * 1000))
+        params["since"] = _utc_millis(since, timezone_name)
     if until is not None:
-        params["until"] = str(int(until.timestamp() * 1000))
+        params["until"] = _utc_millis(until, timezone_name)
     url = (
         f"https://lichess.org/api/games/user/{urllib.parse.quote(username)}?"
         + urllib.parse.urlencode(params)
@@ -80,9 +221,11 @@ def download_lichess(
             "Lichess devolvio una pagina HTML en vez de PGN; "
             "verifica usuario, conexion o restricciones del endpoint"
         )
-    output.write_bytes(content)
     if not content.strip():
-        raise RuntimeError(f"Lichess no devolvio partidas para '{username}'")
+        raise RuntimeError(
+            f"Lichess no devolvio partidas para '{username}' en el rango solicitado"
+        )
+    output.write_bytes(content)
     return output
 
 
@@ -139,10 +282,13 @@ def download_history(
     destination: str | Path,
     since: datetime,
     until: datetime | None = None,
+    timezone_name: str = "UTC",
 ) -> Path:
     normalized = site.strip().lower().replace("https://", "").replace("http://", "").strip("/")
     if normalized.startswith("lichess"):
-        return download_lichess(username, destination, since, until)
+        return download_lichess(
+            username, destination, since, until, timezone_name
+        )
     if normalized.startswith("chess.com"):
         return download_chesscom(username, destination, since, until or datetime.now())
     raise ValueError("Sitio no soportado. Usa lichess.com o chess.com")

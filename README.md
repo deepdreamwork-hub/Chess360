@@ -12,17 +12,30 @@ aperturas, tiempo, finales y errores en informes accionables.
 - Rendimiento por apertura y ECO.
 - Detección de finales reales y clasificación por material.
 - Gestión del reloj, mapa horario y detector de tilt.
+- Estadísticas por día y hora según la zona horaria IANA elegida por el jugador.
+- Comparación de resultados y variación de Elo entre dos períodos seleccionables.
+- Consulta opcional de perfil y estadísticas públicas de Chess.com o Lichess.
+- Descarga de historiales de ambas plataformas; en Lichess incluye partidas
+  clasificadas y casuales.
 - Análisis opcional con Stockfish: ACPL, inaccuracies, mistakes, blunders y puntos de quiebre.
 - Repertorio, desviaciones teóricas y posiciones problema.
 - Plan de estudio y PGN editable de posiciones críticas.
 - Exportación JSON/CSV y dashboard PNG.
-- Aplicación Streamlit local con tableros SVG.
+- Aplicación Streamlit local con secciones independientes y tableros SVG;
+  ajustes avanzados, FEN y soluciones se muestran bajo demanda.
 
 ## Privacidad
 
 Los PGN cargados se procesan en el equipo del usuario. Chess360 no usa una base
 de datos remota ni publica partidas. Las descargas de Lichess o Chess.com son
 opcionales y usan sus APIs públicas.
+
+La zona horaria se elige explícitamente en la aplicación; UTC y las zonas IANA
+disponibles pueden seleccionarse. El país del perfil no se usa para inferirla.
+La consulta de perfil y estadísticas también es opcional, y solo solicita datos
+públicos; no envía el PGN a la plataforma. Los PGN sin hora exacta conservan su
+fecha original, pero no se les asigna un día local ni se incluyen en períodos
+fechados para evitar conversiones imprecisas.
 
 ## Instalación
 
@@ -51,7 +64,15 @@ python3 main.py partidas.pgn --usuario usuario --salida output
 python3 main.py --usuario usuario --sitio lichess.com --salida output
 python3 main.py --usuario usuario --sitio chess.com --salida output
 python3 main.py partidas.pgn --usuario usuario --stockfish /usr/games/stockfish
+python3 main.py partidas.pgn --usuario usuario --zona-horaria America/Mexico_City
+python3 main.py --usuario usuario --sitio lichess.com --estadisticas-publicas
 ```
+
+En la aplicación, selecciona la zona horaria antes de analizar. Con el informe
+cargado, puedes elegir manualmente las fechas inicial y final de cada período
+que quieras comparar. Para la CLI, la zona horaria predeterminada es UTC y se
+puede cambiar con `--zona-horaria`. Los campos estadísticos disponibles dependen
+de los datos que cada plataforma publica.
 
 ## Stockfish
 

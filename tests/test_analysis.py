@@ -170,6 +170,45 @@ def test_snapshot_comparison():
     assert comparison["efectividad_puntos"] == -1
 
 
+def test_compare_custom_periods_reports_score_and_rating_progress():
+    from datetime import date
+    from src.chess360.history import compare_periods
+
+    report = {
+        "partidas": [
+            {"fecha_local": "2026-01-01T10:00:00", "resultado": "victoria",
+             "elo_jugador": 1000,
+             "motor": {"estado": "analizado", "acpl": 50, "blunders": [{}, {}]}},
+            {"fecha_local": "2026-01-02T10:00:00", "resultado": "derrota",
+             "elo_jugador": 1010,
+             "motor": {"estado": "analizado", "acpl": 50, "blunders": [{}]}},
+            {"fecha_local": "2026-02-01T10:00:00", "resultado": "victoria",
+             "elo_jugador": 1012,
+             "motor": {"estado": "analizado", "acpl": 25, "blunders": [{}]}},
+            {"fecha_local": "2026-02-02T10:00:00", "resultado": "victoria",
+             "elo_jugador": 1018,
+             "motor": {"estado": "analizado", "acpl": 25, "blunders": []}},
+        ],
+    }
+
+    result = compare_periods(
+        report,
+        date(2026, 1, 1),
+        date(2026, 1, 31),
+        date(2026, 2, 1),
+        date(2026, 2, 28),
+    )
+
+    assert result["periodos"][0]["efectividad_pct"] == 50.0
+    assert result["periodos"][0]["variacion_elo"] == 10
+    assert result["periodos"][1]["efectividad_pct"] == 100.0
+    assert result["periodos"][0]["blunders_por_partida"] == 1.5
+    assert result["diferencias"]["efectividad_puntos"] == 50.0
+    assert result["diferencias"]["variacion_elo_puntos"] == -4
+    assert result["diferencias"]["acpl_puntos"] == -25
+    assert result["diferencias"]["blunders_por_partida"] == -1
+
+
 def test_merge_reports_deduplicates_games():
     from src.chess360.history import merge_reports
 
@@ -237,6 +276,35 @@ def test_streamlit_app_renders():
     assert any("Chess360" in item.value for item in app.markdown)
 
 
+def test_streamlit_report_sections_render(tmp_path):
+    from streamlit.testing.v1 import AppTest
+    from pathlib import Path
+
+    pgn = tmp_path / "report.pgn"
+    pgn.write_text(
+        '[Event "Friendly"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Result "1-0"]\n[TimeControl "300+0"]\n'
+        '[Date "2026.01.05"]\n[UTCDate "2026.01.05"]\n'
+        '[UTCTime "14:00:00"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n',
+        encoding="utf-8",
+    )
+    report = analyze_pgn(pgn, "Alice", timezone_name="UTC")
+    app = AppTest.from_file(
+        Path(__file__).parent.parent / "app.py",
+        default_timeout=30,
+    )
+    app.session_state["chess360_report"] = report
+    app.session_state["chess360_source"] = "Prueba"
+    app.run()
+
+    assert not app.exception
+    rendered_tab_labels = [tab.label for tab in app.tabs]
+    assert rendered_tab_labels[:4] == [
+        "Resumen", "Progreso", "Aperturas", "Estudio",
+    ]
+    assert rendered_tab_labels[-1] == "Partidas"
+
+
 def test_board_svg_uses_warm_chess_palette():
     from app import _board_svg
 
@@ -271,3 +339,233 @@ def test_chesscom_gmt_endtime_and_tilt_dates(tmp_path):
     report = analyze_pgn(pgn, "alice")
     assert report["partidas_totales"] == 2
     assert report["tilt"]["partidas"] == 1
+
+
+def test_timezone_controls_local_game_date_and_time_bucket(tmp_path):
+    pgn = tmp_path / "timezone.pgn"
+    pgn.write_text(
+        '[Event "Live Chess"]\n'
+        '[White "Alice"]\n'
+        '[Black "Bob"]\n'
+        '[Result "1-0"]\n'
+        '[TimeControl "180+2"]\n'
+        '[Date "2026.01.04"]\n'
+        '[UTCDate "2026.01.05"]\n'
+        '[UTCTime "01:30:00"]\n'
+        "\n"
+        "1. e4 e5 1-0\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_pgn(
+        pgn,
+        "alice",
+        timezone_name="America/Los_Angeles",
+    )
+
+    assert report["zona_horaria"] == "America/Los_Angeles"
+    assert report["partidas"][0]["fecha_local"].startswith("2026-01-04T17:30:00")
+    assert report["por_dia"]["Domingo"]["partidas"] == 1
+    assert report["por_franja"]["Tarde (12-17h)"]["partidas"] == 1
+
+
+def test_invalid_timezone_is_reported(tmp_path):
+    pgn = tmp_path / "empty.pgn"
+    pgn.write_text("", encoding="utf-8")
+
+    try:
+        analyze_pgn(pgn, "alice", timezone_name="Not/A_Real_Zone")
+    except ValueError as exc:
+        assert "Zona horaria IANA" in str(exc)
+    else:
+        raise AssertionError("Se esperaba un error para una zona horaria inválida")
+
+
+def test_games_without_time_are_not_assigned_a_local_weekday(tmp_path):
+    pgn = tmp_path / "date-only.pgn"
+    pgn.write_text(
+        '[Event "Daily"]\n'
+        '[White "Alice"]\n'
+        '[Black "Bob"]\n'
+        '[Result "1-0"]\n'
+        '[Date "2026.01.05"]\n'
+        '[UTCDate "2026.01.05"]\n'
+        "\n"
+        "1. e4 e5 1-0\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_pgn(pgn, "alice", timezone_name="Pacific/Auckland")
+
+    assert report["partidas"][0]["fecha_local"] is None
+    assert report["partidas"][0]["fecha_pgn"] == "2026.01.05"
+    assert report["por_dia"]["Sin fecha"]["partidas"] == 1
+    assert report["por_franja"]["Sin hora"]["partidas"] == 1
+
+
+def test_public_chesscom_profile_stats_are_normalized(monkeypatch):
+    import json
+    from src.chess360 import downloader
+
+    responses = {
+        "https://api.chess.com/pub/player/alice": {
+            "username": "Alice",
+            "name": "Alice Example",
+            "url": "https://www.chess.com/member/alice",
+            "country": "https://api.chess.com/pub/country/US",
+        },
+        "https://api.chess.com/pub/player/alice/stats": {
+            "chess_blitz": {
+                "last": {"rating": 1500},
+                "best": {"rating": 1600},
+                "record": {"win": 10, "loss": 4, "draw": 2},
+            },
+        },
+    }
+    monkeypatch.setattr(
+        downloader,
+        "_http_get",
+        lambda url, accept="application/json": json.dumps(responses[url]).encode(),
+    )
+
+    profile = downloader.fetch_player_stats("chess.com", "Alice")
+
+    assert profile["pais"] == "US"
+    assert profile["modalidades"]["blitz"] == {
+        "rating": 1500,
+        "peak_rating": 1600,
+        "games": 16,
+        "wins": 10,
+        "losses": 4,
+        "draws": 2,
+    }
+
+
+def test_public_lichess_profile_stats_are_normalized(monkeypatch):
+    import json
+    from src.chess360 import downloader
+
+    response = {
+        "username": "Alice",
+        "profile": {"country": "US"},
+        "count": {"all": 20, "win": 10, "loss": 8, "draw": 2},
+        "perfs": {
+            "rapid": {"rating": 1700, "games": 12},
+        },
+    }
+    monkeypatch.setattr(
+        downloader,
+        "_http_get",
+        lambda url, accept="application/json": json.dumps(response).encode(),
+    )
+
+    profile = downloader.fetch_player_stats("lichess.com", "Alice")
+
+    assert profile["record_global"]["games"] == 20
+    assert profile["modalidades"]["rapida"]["rating"] == 1700
+    assert profile["modalidades"]["rapida"]["games"] == 12
+
+
+def test_lichess_download_date_bounds_use_selected_timezone():
+    from datetime import datetime, timezone
+    from src.chess360.downloader import _utc_millis
+
+    local_midnight = datetime(2026, 1, 1)
+    utc_midnight = datetime(2026, 1, 1, 8, tzinfo=timezone.utc)
+
+    assert _utc_millis(local_midnight, "America/Los_Angeles") == str(
+        int(utc_midnight.timestamp() * 1000)
+    )
+
+
+def test_lichess_download_includes_rated_games(monkeypatch, tmp_path):
+    from urllib.parse import parse_qs, urlparse
+    from src.chess360 import downloader
+
+    pgn = b'[Event "Rated game"]\n[Result "1-0"]\n\n1. e4 1-0\n'
+    requested_urls = []
+
+    def fake_http_get(url, accept="application/json"):
+        requested_urls.append(url)
+        return pgn
+
+    monkeypatch.setattr(downloader, "_http_get", fake_http_get)
+
+    path = downloader.download_lichess("multivac", tmp_path)
+
+    assert parse_qs(urlparse(requested_urls[0]).query).get("rated") is None
+    assert path.read_bytes() == pgn
+
+
+def test_lichess_empty_download_does_not_leave_an_empty_pgn(monkeypatch, tmp_path):
+    from src.chess360 import downloader
+
+    monkeypatch.setattr(downloader, "_http_get", lambda *args: b"")
+
+    try:
+        downloader.download_lichess(
+            "multivac", tmp_path, since=None, until=None
+        )
+    except RuntimeError as exc:
+        assert "rango solicitado" in str(exc)
+    else:
+        raise AssertionError("Se esperaba RuntimeError para una descarga vacía")
+
+    assert list(tmp_path.glob("*.pgn")) == []
+
+
+def test_http_get_retries_transient_dns_failure(monkeypatch):
+    import io
+    import socket
+    import urllib.error
+    from src.chess360 import downloader
+
+    attempts = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise urllib.error.URLError(
+                socket.gaierror(
+                    socket.EAI_AGAIN,
+                    "Temporary failure in name resolution",
+                )
+            )
+        return io.BytesIO(b"ok")
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
+
+    assert downloader._http_get("https://example.test") == b"ok"
+    assert attempts == 3
+
+
+def test_http_get_reports_exhausted_dns_retries_without_blame(monkeypatch):
+    import socket
+    import urllib.error
+    from src.chess360 import downloader
+
+    attempts = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        raise urllib.error.URLError(
+            socket.gaierror(
+                socket.EAI_AGAIN,
+                "Temporary failure in name resolution",
+            )
+        )
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
+
+    try:
+        downloader._http_get("https://example.test")
+    except RuntimeError as exc:
+        assert "no confirma que el usuario sea inválido" in str(exc)
+    else:
+        raise AssertionError("Se esperaba un error al agotar los reintentos DNS")
+
+    assert attempts == 3

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .analysis import analyze_pgn
-from .downloader import download_history
+from .downloader import download_history, fetch_player_stats
 from .engine import find_stockfish
 from .plots import generate_dashboard
 from .export import (
@@ -30,6 +30,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sitio", choices=["lichess.com", "chess.com"])
     parser.add_argument("--desde", help="Fecha inicial ISO AAAA-MM-DD")
     parser.add_argument("--hasta", help="Fecha final ISO AAAA-MM-DD")
+    parser.add_argument(
+        "--zona-horaria",
+        default="UTC",
+        help="Zona horaria IANA para fechas locales (por defecto: UTC)",
+    )
+    parser.add_argument(
+        "--estadisticas-publicas",
+        action="store_true",
+        help="Consultar perfil y estadísticas públicas de Chess.com o Lichess",
+    )
     parser.add_argument("--salida", default="output", help="Directorio de salida")
     parser.add_argument("--plies-apertura", type=int, default=4)
     parser.add_argument("--ventana-movil", type=int, default=10)
@@ -50,9 +60,13 @@ def main() -> int:
     if args.pgn:
         pgn_path = args.pgn
     elif args.usuario and args.sitio:
-        until = datetime.now()
+        until = datetime.now(timezone.utc)
         if args.hasta:
-            until = datetime.strptime(args.hasta, "%Y-%m-%d")
+            until = (
+                datetime.strptime(args.hasta, "%Y-%m-%d")
+                + timedelta(days=1)
+                - timedelta(microseconds=1)
+            )
         if args.desde:
             since = datetime.strptime(args.desde, "%Y-%m-%d")
         else:
@@ -64,6 +78,7 @@ def main() -> int:
                 "data/pgn",
                 since,
                 until,
+                args.zona_horaria,
             ))
             print(f"PGN descargado: {pgn_path}")
         except (ValueError, RuntimeError) as exc:
@@ -79,21 +94,41 @@ def main() -> int:
         stockfish_path = find_stockfish()
     elif args.stockfish:
         stockfish_path = args.stockfish
-    report = analyze_pgn(
-        pgn_path,
-        username,
-        opening_plies=args.plies_apertura,
-        moving_window=args.ventana_movil,
-        stockfish_path=stockfish_path,
-        engine_depth=args.engine_depth,
-        tilt_window_minutes=args.tilt_minutos,
-        tilt_streak=args.tilt_racha,
-    )
+    try:
+        report = analyze_pgn(
+            pgn_path,
+            username,
+            opening_plies=args.plies_apertura,
+            moving_window=args.ventana_movil,
+            stockfish_path=stockfish_path,
+            engine_depth=args.engine_depth,
+            tilt_window_minutes=args.tilt_minutos,
+            tilt_streak=args.tilt_racha,
+            timezone_name=args.zona_horaria,
+        )
+    except ValueError as exc:
+        print(f"Error de análisis: {exc}")
+        return 1
     if "error" in report:
         print(report["error"])
         if report["incidencias"]:
             print("Incidencias:", *report["incidencias"], sep="\n- ")
         return 1
+
+    if args.estadisticas_publicas:
+        profile_site = args.sitio or report.get("plataforma_principal")
+        if profile_site not in {"chess.com", "lichess", "lichess.com"}:
+            print(
+                "Aviso: no se pudo identificar Chess.com o Lichess; "
+                "se omiten las estadísticas públicas."
+            )
+        else:
+            try:
+                report["perfil_externo"] = fetch_player_stats(
+                    profile_site, username
+                )
+            except (RuntimeError, ValueError) as exc:
+                print(f"Aviso: no se pudo consultar el perfil externo: {exc}")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = Path(args.salida) / f"chess360_{stamp}"

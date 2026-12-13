@@ -8,6 +8,7 @@ import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import available_timezones
 
 os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 
@@ -19,9 +20,9 @@ import chess
 import chess.svg
 
 from src.chess360.analysis import analyze_pgn
-from src.chess360.downloader import download_history
+from src.chess360.downloader import download_history, fetch_player_stats
 from src.chess360.engine import find_stockfish
-from src.chess360.history import compare_snapshots, merge_reports
+from src.chess360.history import compare_periods, compare_snapshots, merge_reports
 from src.chess360.study import recommend_study
 
 
@@ -29,6 +30,7 @@ st.set_page_config(
     page_title="Chess360",
     page_icon="♟",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 st.markdown(
@@ -45,6 +47,9 @@ st.markdown(
     [data-testid="stSidebar"] {
         background: #EAEFF5;
         border-right: 1px solid #CBD5E1;
+    }
+    [data-testid="stHeader"] {
+        background: var(--chess360-bg);
     }
     [data-testid="stMetric"] {
         background: var(--chess360-panel);
@@ -86,6 +91,39 @@ st.markdown(
         padding: 8px 13px;
     }
     .stTabs [aria-selected="true"] { color: var(--chess360-accent) !important; }
+    .stTabs [data-baseweb="tab-highlight"] {
+        background-color: var(--chess360-accent);
+    }
+    [data-testid="stFormSubmitButton"] button {
+        background: var(--chess360-accent);
+        border-color: var(--chess360-accent);
+        color: #FFFFFF;
+    }
+    [data-testid="stFormSubmitButton"] button:hover {
+        background: #166534;
+        border-color: #166534;
+    }
+    input[type="radio"],
+    input[type="checkbox"] {
+        accent-color: var(--chess360-accent);
+    }
+    [data-testid="stRadioOption"][data-selected="true"] > div > div:first-child {
+        background: var(--chess360-accent) !important;
+        border-color: var(--chess360-accent) !important;
+    }
+    [data-testid="stFileUploaderDropzone"] {
+        background: #FFFFFF;
+        border: 1px dashed #94A3B8;
+    }
+    [data-testid="stFileUploaderDropzone"] button {
+        color: #0F172A;
+        border-color: #CBD5E1;
+    }
+    [data-testid="stTextInput"] input,
+    [data-testid="stDateInput"] input {
+        background: #FFFFFF;
+        color: #0F172A;
+    }
     .chess360-board {
         background: #FFFFFF;
         border: 1px solid var(--chess360-border);
@@ -107,6 +145,7 @@ def _process_bytes(
     moving_window: int,
     engine_path: str | None,
     engine_depth: int,
+    timezone_name: str,
 ) -> dict[str, Any]:
     temp_path: str | None = None
     try:
@@ -120,6 +159,7 @@ def _process_bytes(
             moving_window=moving_window,
             stockfish_path=engine_path,
             engine_depth=engine_depth,
+            timezone_name=timezone_name,
         )
     finally:
         if temp_path:
@@ -160,8 +200,8 @@ def _outcomes_frame(report: dict[str, Any]) -> pd.DataFrame:
     frame = pd.DataFrame(rows)
     if frame.empty:
         return frame
-    return frame.melt(
-        id_vars=["Categoria"],
+    frame = frame.melt(
+        id_vars=["Categoria", "partidas"],
         value_vars=["victorias_pct", "derrotas_pct", "tablas_pct"],
         var_name="Resultado",
         value_name="Porcentaje",
@@ -170,6 +210,15 @@ def _outcomes_frame(report: dict[str, Any]) -> pd.DataFrame:
         "derrotas_pct": "Derrota",
         "tablas_pct": "Tablas",
     })
+    frame["Categoria"] = frame.apply(
+        lambda row: f"{row['Categoria']} (n={row['partidas']})",
+        axis=1,
+    )
+    return frame.drop(columns=["partidas"])
+
+
+def _game_local_date(game: dict[str, Any]) -> str | None:
+    return game.get("fecha_local") or game.get("fecha_argentina")
 
 
 def _filter_report(
@@ -185,7 +234,9 @@ def _filter_report(
             continue
         if color != "Todos" and game.get("color") != color:
             continue
-        raw_date = game.get("fecha_argentina")
+        raw_date = _game_local_date(game)
+        if start_date is not None and not raw_date:
+            continue
         if start_date is not None and raw_date:
             game_date = datetime.fromisoformat(raw_date).date()
             if game_date < start_date or game_date > end_date:
@@ -225,12 +276,13 @@ def _filter_report(
     )
     elo_by_rhythm: dict[str, dict[str, Any]] = {}
     for game in filtered:
-        if game.get("elo_jugador") is None or not game.get("fecha_argentina"):
+        raw_date = _game_local_date(game)
+        if game.get("elo_jugador") is None or not raw_date:
             continue
         elo_by_rhythm.setdefault(game["ritmo"], {"historial": []})[
             "historial"
         ].append({
-            "fecha": game["fecha_argentina"],
+            "fecha": raw_date,
             "elo": game["elo_jugador"],
             "resultado": game["resultado"],
         })
@@ -264,9 +316,12 @@ def _filter_report(
 
     heatmap: dict[str, dict[str, dict[str, int]]] = {}
     for game in filtered:
-        day = datetime.fromisoformat(game["fecha_argentina"]).strftime("%A") if game.get(
-            "fecha_argentina"
-        ) else "Sin fecha"
+        raw_date = _game_local_date(game)
+        day = (
+            datetime.fromisoformat(raw_date).strftime("%A")
+            if raw_date and game.get("franja_horaria") != "Sin hora"
+            else "Sin fecha"
+        )
         day_names = {
             "Monday": "Lunes", "Tuesday": "Martes", "Wednesday": "Miércoles",
             "Thursday": "Jueves", "Friday": "Viernes", "Saturday": "Sábado",
@@ -416,63 +471,107 @@ def _render_position(
         st.code(fen, language="text")
 
 
-def _render_dashboard(report: dict[str, Any]) -> None:
-    st.subheader("Resumen de rendimiento")
-    analyzed = [
-        game["motor"]["acpl"]
-        for game in report.get("partidas", [])
-        if game.get("motor", {}).get("estado") == "analizado"
-        and game["motor"].get("acpl") is not None
-    ]
-    result_columns = st.columns(6)
-    result_columns[0].metric("Partidas", report["partidas_totales"])
-    result_columns[1].metric("Efectividad", f"{report['efectividad_pct']:.1f}%")
-    result_columns[2].metric("Victorias", report["victorias"])
-    result_columns[3].metric("Derrotas", report["derrotas"])
-    result_columns[4].metric("Tablas", report["tablas"])
-    result_columns[5].metric(
-        "ACPL",
-        f"{sum(analyzed) / len(analyzed):.1f}" if analyzed else "N/D",
-        help="Disponible solo con análisis Stockfish.",
-    )
-    if report["partidas_totales"] < 10:
-        st.caption("⚠️ Muestra pequeña: interpreta los porcentajes con cautela.")
-
-    left, right = st.columns(2)
-    with left:
-        result_data = pd.DataFrame({
-            "Resultado": ["Victorias", "Derrotas", "Tablas"],
-            "Partidas": [report["victorias"], report["derrotas"], report["tablas"]],
-        })
-        fig = px.bar(
-            result_data,
-            x="Resultado",
-            y="Partidas",
-            color="Resultado",
-            color_discrete_map={
-                "Victorias": "#16A34A",
-                "Derrotas": "#DC2626",
-                "Tablas": "#D97706",
-            },
-            title="Resultados generales",
+def _render_dashboard(report: dict[str, Any], section: str = "summary") -> None:
+    if section == "summary":
+        st.subheader("Rendimiento general")
+        analyzed = [
+            game["motor"]["acpl"]
+            for game in report.get("partidas", [])
+            if game.get("motor", {}).get("estado") == "analizado"
+            and game["motor"].get("acpl") is not None
+        ]
+        result_columns = st.columns(4)
+        result_columns[0].metric("Partidas", report["partidas_totales"])
+        result_columns[1].metric(
+            f"Efectividad · n={report['partidas_totales']}",
+            f"{report['efectividad_pct']:.1f}%",
         )
-        st.plotly_chart(_style_chart(fig), use_container_width=True)
-    with right:
-        frame = _outcomes_frame(report)
-        if not frame.empty:
+        result_columns[2].metric(
+            "Resultados",
+            f"{report['victorias']}V · {report['derrotas']}D · {report['tablas']}T",
+        )
+        result_columns[3].metric(
+            "ACPL · Stockfish",
+            f"{sum(analyzed) / len(analyzed):.1f}" if analyzed else "N/D",
+            help=f"Disponible en {len(analyzed)} partidas analizadas con Stockfish.",
+        )
+        if report["partidas_totales"] < 10:
+            st.caption("Muestra pequeña: interpreta los porcentajes con cautela.")
+
+        left, right = st.columns(2)
+        with left, st.container(border=True):
+            result_data = pd.DataFrame({
+                "Resultado": ["Victorias", "Derrotas", "Tablas"],
+                "Partidas": [
+                    report["victorias"], report["derrotas"], report["tablas"],
+                ],
+            })
             fig = px.bar(
-                frame,
-                x="Categoria",
-                y="Porcentaje",
+                result_data,
+                x="Resultado",
+                y="Partidas",
                 color="Resultado",
-                barmode="group",
-                title="Resultados por color y ritmo",
-                range_y=[0, 100],
+                color_discrete_map={
+                    "Victorias": "#16A34A",
+                    "Derrotas": "#DC2626",
+                    "Tablas": "#D97706",
+                },
+                title="Resultados por cantidad de partidas",
             )
             st.plotly_chart(_style_chart(fig), use_container_width=True)
+        with right, st.container(border=True):
+            frame = _outcomes_frame(report)
+            if not frame.empty:
+                fig = px.bar(
+                    frame,
+                    x="Categoria",
+                    y="Porcentaje",
+                    color="Resultado",
+                    barmode="group",
+                    title="Porcentaje por color y ritmo · volumen en etiquetas",
+                    labels={
+                        "Porcentaje": "Partidas (%)",
+                        "Categoria": "Categoría",
+                    },
+                    range_y=[0, 100],
+                )
+                st.plotly_chart(_style_chart(fig), use_container_width=True)
+        return
 
+    if section == "openings":
+        st.subheader("Aperturas más frecuentes")
+        opening_data = report.get("rendimiento_opening", [])
+        if not opening_data:
+            st.info("No se encontraron códigos ECO en el PGN.")
+            return
+        opening_frame = pd.DataFrame(opening_data).sort_values(
+            "partidas", ascending=False
+        ).head(12)
+        fig = px.bar(
+            opening_frame.sort_values("victorias_pct"),
+            x="victorias_pct",
+            y="nombre",
+            orientation="h",
+            text="partidas",
+            title="Porcentaje de victorias · volumen en barras",
+            labels={
+                "victorias_pct": "Victorias (%)",
+                "nombre": "Apertura",
+                "partidas": "Partidas",
+            },
+        )
+        fig.update_traces(
+            texttemplate="%{text} partidas",
+            textposition="outside",
+            cliponaxis=False,
+        )
+        fig.update_layout(xaxis_range=[0, 110])
+        st.plotly_chart(_style_chart(fig), use_container_width=True)
+        return
+
+    st.subheader("Tendencias y horarios")
     left, right = st.columns(2)
-    with left:
+    with left, st.container(border=True):
         elo_by_rhythm = report.get("elo_por_ritmo", {})
         elo_data = [
             {"ritmo": rhythm, **item}
@@ -498,33 +597,7 @@ def _render_dashboard(report: dict[str, Any]) -> None:
                 st.info("El PGN no contiene ratings históricos utilizables.")
         else:
             st.info("El PGN no contiene ratings históricos.")
-    with right:
-        opening_data = report.get("rendimiento_opening", [])
-        if opening_data:
-            opening_frame = pd.DataFrame(opening_data).sort_values(
-                "partidas", ascending=False
-            ).head(12)
-            fig = px.bar(
-                opening_frame.sort_values("victorias_pct"),
-                x="victorias_pct",
-                y="nombre",
-                orientation="h",
-                text="partidas",
-                title="Top 10 aperturas por volumen",
-                labels={"victorias_pct": "Victorias (%)", "nombre": "Apertura"},
-            )
-            fig.update_traces(
-                texttemplate="%{text} partidas",
-                textposition="outside",
-                cliponaxis=False,
-            )
-            fig.update_layout(xaxis_range=[0, 110])
-            st.plotly_chart(_style_chart(fig), use_container_width=True)
-        else:
-            st.info("No se encontraron códigos ECO en el PGN.")
-
-    left, right = st.columns(2)
-    with left:
+    with right, st.container(border=True):
         heatmap = report.get("mapa_calor", {})
         days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
         periods = [
@@ -534,8 +607,10 @@ def _render_dashboard(report: dict[str, Any]) -> None:
             "Noche (18-23h)",
         ]
         values = []
+        volumes = []
         for day in days:
             row = []
+            volume_row = []
             for period in periods:
                 data = heatmap.get(day, {}).get(period)
                 total = data.get("partidas", 0) if data else 0
@@ -544,23 +619,29 @@ def _render_dashboard(report: dict[str, Any]) -> None:
                     if total else None
                 )
                 row.append(score)
+                volume_row.append(total)
             values.append(row)
+            volumes.append(volume_row)
         if any(value is not None for row in values for value in row):
             fig = go.Figure(data=go.Heatmap(
                 z=values,
+                customdata=volumes,
                 x=["Madrugada", "Mañana", "Tarde", "Noche"],
                 y=days,
                 zmin=0,
                 zmax=100,
                 colorscale="RdYlGn",
                 colorbar={"title": "Efectividad %"},
-                hovertemplate="%{y}, %{x}: %{z:.1f}%<extra></extra>",
+                hovertemplate=(
+                    "%{y}, %{x}: %{z:.1f}% · n=%{customdata}<extra></extra>"
+                ),
             ))
-            fig.update_layout(title="Efectividad por día y franja")
+            fig.update_layout(title="Efectividad por día y franja · hover muestra n")
             st.plotly_chart(_style_chart(fig), use_container_width=True)
         else:
             st.info("No hay suficientes datos de fecha/hora para el mapa.")
-    with right:
+
+    with st.container(border=True):
         phase_values: dict[str, list[float]] = {
             "Apertura": [], "Medio juego": [], "Final": [],
         }
@@ -574,7 +655,11 @@ def _render_dashboard(report: dict[str, Any]) -> None:
                 if average is not None:
                     phase_values[label].append(average)
         phase_rows = [
-            {"Fase": label, "Segundos promedio": sum(values) / len(values)}
+            {
+                "Fase": label,
+                "Segundos promedio": sum(values) / len(values),
+                "Partidas": len(values),
+            }
             for label, values in phase_values.items() if values
         ]
         if phase_rows:
@@ -582,8 +667,10 @@ def _render_dashboard(report: dict[str, Any]) -> None:
                 pd.DataFrame(phase_rows),
                 x="Fase",
                 y="Segundos promedio",
-                title="Tiempo consumido por fase",
+                text="Partidas",
+                title="Tiempo por fase · número de partidas en barras",
             )
+            fig.update_traces(texttemplate="n=%{text}", textposition="outside")
             st.plotly_chart(_style_chart(fig), use_container_width=True)
         else:
             st.info("No hay relojes [%clk] suficientes para medir el tiempo por fase.")
@@ -594,7 +681,13 @@ def _render_game_details(report: dict[str, Any]) -> None:
     frame = pd.DataFrame([
         {
             "N.º": game["numero"],
-            "Fecha (Argentina)": game.get("fecha_argentina"),
+            f"Fecha local ({report.get('zona_horaria', 'UTC')})": (
+                _game_local_date(game)
+                or (
+                    f'{game["fecha_pgn"]} (sin hora)'
+                    if game.get("fecha_pgn") else None
+                )
+            ),
             "Color": game["color"],
             "Resultado": game["resultado"],
             "ECO": game.get("eco"),
@@ -606,9 +699,13 @@ def _render_game_details(report: dict[str, Any]) -> None:
     ])
     st.dataframe(frame, use_container_width=True, hide_index=True)
 
-    if games:
+    if games and st.checkbox(
+        "Mostrar tableros y posiciones (opcional)",
+        value=False,
+        key="show_game_positions",
+    ):
         selection = st.selectbox(
-            "Ver posiciones FEN críticas",
+            "Partida",
             options=range(len(games)),
             format_func=lambda index: (
                 f"Partida {games[index]['numero']} — "
@@ -691,7 +788,17 @@ def _render_problem_positions(report: dict[str, Any]) -> None:
         st.info("No se encontraron posiciones problema.")
         return
     frame = pd.DataFrame(problems)
-    st.dataframe(frame, use_container_width=True, hide_index=True)
+    summary_columns = [
+        column for column in (
+            "partida", "tipo", "fase", "ply", "perdida_peones",
+        )
+        if column in frame
+    ]
+    st.dataframe(
+        frame[summary_columns],
+        use_container_width=True,
+        hide_index=True,
+    )
     types = sorted(frame["tipo"].dropna().unique())
     selected_type = st.selectbox("Filtrar tipo", ["Todos", *types])
     if selected_type != "Todos":
@@ -705,12 +812,17 @@ def _render_problem_positions(report: dict[str, Any]) -> None:
         ),
     )
     selected_problem = frame.iloc[selected]
-    _render_position(
-        selected_problem["fen"],
-        f"Problema · partida {selected_problem['partida']} · ply "
-        f"{selected_problem['ply']}",
-        solution=selected_problem.get("mejor_jugada"),
-    )
+    if st.checkbox(
+        "Mostrar tablero de la posición seleccionada",
+        value=False,
+        key="show_problem_board",
+    ):
+        _render_position(
+            selected_problem["fen"],
+            f"Problema · partida {selected_problem['partida']} · ply "
+            f"{selected_problem['ply']}",
+            solution=selected_problem.get("mejor_jugada"),
+        )
 
 
 def _render_style(report: dict[str, Any]) -> None:
@@ -770,6 +882,161 @@ def _render_comparison(previous: dict[str, Any], current: dict[str, Any]) -> Non
     columns[3].metric("Derrotas nuevas", comparison["derrotas"])
 
 
+def _render_period_comparison(
+    report: dict[str, Any],
+    available_dates: list[date],
+) -> None:
+    if not available_dates:
+        st.info("Se necesitan fechas válidas en el PGN para comparar períodos.")
+        return
+
+    first_date = min(available_dates)
+    last_date = max(available_dates)
+    midpoint = first_date + (last_date - first_date) // 2
+    second_start = min(midpoint + timedelta(days=1), last_date)
+    with st.expander("Comparar dos períodos", expanded=False):
+        first_column, second_column = st.columns(2)
+        first_range = first_column.date_input(
+            "Período A",
+            value=(first_date, midpoint),
+            key="compare_period_a",
+        )
+        second_range = second_column.date_input(
+            "Período B",
+            value=(second_start, last_date),
+            key="compare_period_b",
+        )
+        if len(first_range) != 2 or len(second_range) != 2:
+            st.info("Selecciona la fecha inicial y final de ambos períodos.")
+            return
+
+        try:
+            comparison = compare_periods(
+                report,
+                first_range[0],
+                first_range[1],
+                second_range[0],
+                second_range[1],
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        first, second = comparison["periodos"]
+        differences = comparison["diferencias"]
+        rows = [
+            {
+                "Métrica": "Partidas",
+                "Período A": first["partidas"],
+                "Período B": second["partidas"],
+                "Cambio (B - A)": differences["partidas"],
+            },
+            {
+                "Métrica": "Victorias / derrotas / tablas",
+                "Período A": f'{first["victorias"]} / {first["derrotas"]} / {first["tablas"]}',
+                "Período B": f'{second["victorias"]} / {second["derrotas"]} / {second["tablas"]}',
+                "Cambio (B - A)": (
+                    f'{differences["victorias"]:+} / '
+                    f'{differences["derrotas"]:+} / {differences["tablas"]:+}'
+                ),
+            },
+            {
+                "Métrica": "Efectividad",
+                "Período A": f'{first["efectividad_pct"]:.2f}%',
+                "Período B": f'{second["efectividad_pct"]:.2f}%',
+                "Cambio (B - A)": f'{differences["efectividad_puntos"]:+.2f} pp',
+            },
+            {
+                "Métrica": "Variación de Elo dentro del período",
+                "Período A": (
+                    f'{first["variacion_elo"]:+}'
+                    if first["variacion_elo"] is not None else "N/D"
+                ),
+                "Período B": (
+                    f'{second["variacion_elo"]:+}'
+                    if second["variacion_elo"] is not None else "N/D"
+                ),
+                "Cambio (B - A)": (
+                    f'{differences["variacion_elo_puntos"]:+}'
+                    if differences["variacion_elo_puntos"] is not None else "N/D"
+                ),
+            },
+            {
+                "Métrica": "ACPL promedio (Stockfish)",
+                "Período A": (
+                    first["acpl_promedio"]
+                    if first["acpl_promedio"] is not None else "N/D"
+                ),
+                "Período B": (
+                    second["acpl_promedio"]
+                    if second["acpl_promedio"] is not None else "N/D"
+                ),
+                "Cambio (B - A)": (
+                    differences["acpl_puntos"]
+                    if differences["acpl_puntos"] is not None else "N/D"
+                ),
+            },
+            {
+                "Métrica": "Blunders por partida (Stockfish)",
+                "Período A": (
+                    first["blunders_por_partida"]
+                    if first["blunders_por_partida"] is not None else "N/D"
+                ),
+                "Período B": (
+                    second["blunders_por_partida"]
+                    if second["blunders_por_partida"] is not None else "N/D"
+                ),
+                "Cambio (B - A)": (
+                    differences["blunders_por_partida"]
+                    if differences["blunders_por_partida"] is not None else "N/D"
+                ),
+            },
+        ]
+        comparison_frame = pd.DataFrame(rows).astype(str)
+        st.dataframe(comparison_frame, use_container_width=True, hide_index=True)
+        st.caption(
+            "Las fechas corresponden a la zona horaria del informe. "
+            "La variación de Elo requiere dos o más ratings; las métricas de "
+            "errores requieren análisis Stockfish en ambos períodos."
+        )
+
+
+def _render_external_profile(report: dict[str, Any]) -> None:
+    profile = report.get("perfil_externo")
+    if not profile:
+        return
+    with st.expander("Perfil y estadísticas públicas", expanded=False):
+        st.markdown(
+            f"**{profile.get('nombre') or profile['usuario']}** · "
+            f"[Ver perfil]({profile['url']})"
+        )
+        st.caption(
+            f"{profile['plataforma']} · País publicado: {profile.get('pais') or 'No disponible'}"
+        )
+        modalities = profile.get("modalidades", {})
+        if modalities:
+            rows = []
+            for name, stats in modalities.items():
+                rows.append({
+                    "Modalidad": name,
+                    "Rating actual": stats.get("rating"),
+                    "Rating máximo": stats.get("peak_rating"),
+                    "Partidas": stats.get("games"),
+                    "Victorias": stats.get("wins"),
+                    "Derrotas": stats.get("losses"),
+                    "Tablas": stats.get("draws"),
+                })
+            frame = pd.DataFrame(rows)
+            frame = frame.dropna(axis="columns", how="all")
+            st.dataframe(frame, use_container_width=True, hide_index=True)
+        record = profile.get("record_global")
+        if record:
+            st.caption(
+                "Récord global Lichess: "
+                f'{record.get("wins", 0)}V / {record.get("losses", 0)}D / '
+                f'{record.get("draws", 0)}T en {record.get("games", 0)} partidas.'
+            )
+
+
 def _render_study_plan(report: dict[str, Any]) -> None:
     plan = report.get("plan_estudio", {})
     summary = plan.get("resumen", {})
@@ -788,10 +1055,8 @@ def _render_study_plan(report: dict[str, Any]) -> None:
             "Prioridad": item["prioridad"],
             "Tipo": item["tipo"],
             "Fase": item["fase"],
-            "Frecuencia": item["frecuencia"],
-            "Pérdida media": item.get("perdida_promedio_peones"),
             "Tema": item["titulo"],
-            "Ejercicio": item["ejercicio"],
+            "Frecuencia": item["frecuencia"],
             "Duración": f"{item['duracion_min']} min",
         }
         for item in plan["plan"]
@@ -806,27 +1071,47 @@ def _render_study_plan(report: dict[str, Any]) -> None:
         ),
     )
     topic = plan["plan"][selected]
-    st.markdown(f"**Objetivo:** {topic['objetivo']}")
-    st.markdown(f"**Cómo estudiar:** {topic['ejercicio']}")
-    st.markdown(f"**Consejo por fase:** {topic['indicacion_fase']}")
-    positions = topic.get("posiciones", [])
-    if positions:
-        position_frame = pd.DataFrame(positions)
-        st.dataframe(position_frame, use_container_width=True, hide_index=True)
-        position = st.selectbox(
-            "Posición a revisar",
-            options=range(len(positions)),
-            format_func=lambda index: (
-                f"Partida {positions[index]['partida']} · "
-                f"ply {positions[index]['ply']} · {positions[index]['tipo']}"
-            ),
-        )
-        _render_position(
-            positions[position]["fen"],
-            f"Problema · partida {positions[position]['partida']} · ply "
-            f"{positions[position]['ply']}",
-            solution=positions[position].get("mejor_jugada"),
-        )
+    if st.checkbox(
+        "Mostrar ejercicios y posiciones de este tema",
+        value=False,
+        key=f"show_study_topic_{selected}",
+    ):
+        st.markdown(f"**Objetivo:** {topic['objetivo']}")
+        st.markdown(f"**Cómo estudiar:** {topic['ejercicio']}")
+        st.markdown(f"**Consejo por fase:** {topic['indicacion_fase']}")
+        positions = topic.get("posiciones", [])
+        if positions:
+            position_frame = pd.DataFrame(positions)
+            summary_columns = [
+                column for column in (
+                    "partida", "tipo", "ply",
+                )
+                if column in position_frame
+            ]
+            st.dataframe(
+                position_frame[summary_columns],
+                use_container_width=True,
+                hide_index=True,
+            )
+            position = st.selectbox(
+                "Posición a revisar",
+                options=range(len(positions)),
+                format_func=lambda index: (
+                    f"Partida {positions[index]['partida']} · "
+                    f"ply {positions[index]['ply']} · {positions[index]['tipo']}"
+                ),
+            )
+            if st.checkbox(
+                "Mostrar tablero de la posición a revisar",
+                value=False,
+                key=f"show_study_board_{selected}",
+            ):
+                _render_position(
+                    positions[position]["fen"],
+                    f"Problema · partida {positions[position]['partida']} · ply "
+                    f"{positions[position]['ply']}",
+                    solution=positions[position].get("mejor_jugada"),
+                )
 
     from src.chess360.study import study_pgn
 
@@ -849,12 +1134,7 @@ def main() -> None:
     )
 
     with st.sidebar:
-        st.header("Entrada")
-        input_mode = st.radio(
-            "Origen de partidas",
-            ["Subir archivo PGN", "Descargar del sitio"],
-        )
-        st.divider()
+        st.header("Análisis avanzado")
         with st.expander("Ajustes avanzados", expanded=False):
             opening_plies = st.number_input(
                 "Ply para secuencia de apertura",
@@ -883,6 +1163,30 @@ def main() -> None:
             ).strip()
             engine_depth = st.slider("Profundidad del motor", 6, 20, 10)
 
+    st.subheader("Nueva revisión")
+    input_mode = st.radio(
+        "Origen de partidas",
+        ["Subir archivo PGN", "Descargar del sitio"],
+        horizontal=True,
+    )
+    timezone_options = [
+        "Selecciona una zona horaria",
+        *sorted(available_timezones()),
+    ]
+    with st.container(border=True):
+        timezone_column, profile_column = st.columns([1.2, 1])
+        timezone_name = timezone_column.selectbox(
+            "Zona horaria del jugador",
+            timezone_options,
+            help="Se usa para convertir la hora UTC del PGN y calcular día y franja.",
+        )
+        fetch_public_stats = profile_column.checkbox(
+            "Consultar perfil y estadísticas públicas",
+            value=False,
+            help="Consulta la API pública; el PGN no se envía a la plataforma.",
+        )
+        profile_column.caption("Los PGN se procesan en este equipo.")
+
     content: bytes | None = None
     uploaded_files = []
     username = ""
@@ -896,7 +1200,10 @@ def main() -> None:
                 accept_multiple_files=True,
             )
             username = st.text_input("Tu nombre de usuario").strip()
-            process_clicked = st.form_submit_button("Analizar PGN")
+            process_clicked = st.form_submit_button(
+                "Analizar PGN",
+                type="primary",
+            )
         if process_clicked and uploaded_files:
             content = uploaded_files[0].getvalue()
             if username:
@@ -919,11 +1226,16 @@ def main() -> None:
                 "Rango de fechas",
                 value=(default_since, default_until),
             )
-            process_clicked = st.form_submit_button("Descargar y analizar")
+            process_clicked = st.form_submit_button(
+                "Descargar y analizar",
+                type="primary",
+            )
 
     if process_clicked:
         if not username:
             st.error("Indica un nombre de usuario.")
+        elif timezone_name == "Selecciona una zona horaria":
+            st.error("Selecciona la zona horaria del jugador antes de analizar.")
         elif use_engine and not engine_path:
             st.error("Indica una ruta válida al ejecutable Stockfish.")
         else:
@@ -939,6 +1251,7 @@ def main() -> None:
                             "data/pgn",
                             datetime.combine(start_date, datetime.min.time()),
                             datetime.combine(end_date, datetime.max.time()),
+                            timezone_name,
                         )
                         content = pgn_path.read_bytes()
                     if input_mode == "Subir archivo PGN" and not uploaded_files:
@@ -952,6 +1265,7 @@ def main() -> None:
                                 int(moving_window),
                                 engine_path if use_engine else None,
                                 int(engine_depth),
+                                timezone_name,
                             )
                             for uploaded in uploaded_files
                         ]
@@ -976,8 +1290,27 @@ def main() -> None:
                             int(moving_window),
                             engine_path if use_engine else None,
                             int(engine_depth),
+                            timezone_name,
                         )
                         source_label = str(pgn_path)
+                    profile_error = None
+                    if fetch_public_stats and "error" not in report:
+                        platform_name = (
+                            site if input_mode == "Descargar del sitio"
+                            else report.get("plataforma_principal")
+                        )
+                        if platform_name not in {"chess.com", "lichess", "lichess.com"}:
+                            profile_error = (
+                                "No se pudo identificar Chess.com o Lichess en la fuente "
+                                "de partidas; no se consultó el perfil externo."
+                            )
+                        else:
+                            try:
+                                report["perfil_externo"] = fetch_player_stats(
+                                    platform_name, username
+                                )
+                            except (RuntimeError, ValueError) as exc:
+                                profile_error = f"No se pudo consultar el perfil externo: {exc}"
                 if "error" in report:
                     st.error(report["error"])
                     for incident in report.get("incidencias", []):
@@ -985,6 +1318,9 @@ def main() -> None:
                 else:
                     st.session_state["chess360_report"] = report
                     st.session_state["chess360_source"] = source_label
+                    st.session_state["chess360_profile_error"] = profile_error
+                    if profile_error:
+                        st.warning(profile_error)
             except Exception as exc:
                 st.error(f"No se pudo completar el análisis: {exc}")
 
@@ -994,14 +1330,31 @@ def main() -> None:
         return
 
     available_dates = [
-        datetime.fromisoformat(game["fecha_argentina"]).date()
+        datetime.fromisoformat(local_date).date()
         for game in report.get("partidas", [])
-        if game.get("fecha_argentina")
+        if (local_date := _game_local_date(game))
     ]
-    with st.sidebar:
-        st.header("Filtros del dashboard")
+    games_without_local_time = sum(
+        bool(game.get("fecha_pgn")) and not _game_local_date(game)
+        for game in report.get("partidas", [])
+    )
+    st.markdown(
+        '<div class="chess360-header">'
+        f'<div><div class="chess360-title">{report["usuario"]}</div>'
+        '<div class="chess360-caption">'
+        f'{report["plataforma_principal"] or "Fuente local"} · '
+        f'{report["partidas_totales"]} partidas · '
+        f'Zona horaria: {report.get("zona_horaria", "UTC")}'
+        "</div></div>"
+        f'<div class="chess360-chip">Fuente: '
+        f'{st.session_state.get("chess360_source", "PGN")}</div>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    with st.expander("Filtros", expanded=False):
+        filter_columns = st.columns(3)
         if available_dates:
-            date_range = st.date_input(
+            date_range = filter_columns[0].date_input(
                 "Periodo",
                 value=(min(available_dates), max(available_dates)),
                 key="dashboard_dates",
@@ -1012,20 +1365,16 @@ def main() -> None:
             game.get("ritmo", "sin_tiempo")
             for game in report.get("partidas", [])
         })
-        selected_rhythm = st.selectbox(
+        selected_rhythm = filter_columns[1].selectbox(
             "Ritmo",
             rhythm_options,
             key="dashboard_rhythm",
         )
-        selected_color = st.selectbox(
+        selected_color = filter_columns[2].selectbox(
             "Color",
             ["Todos", "Blancas", "Negras"],
             key="dashboard_color",
         )
-        st.caption(
-            "Los filtros afectan el dashboard y la tabla de partidas."
-        )
-
     if len(date_range) == 2:
         filter_start, filter_end = date_range
     else:
@@ -1038,55 +1387,73 @@ def main() -> None:
         selected_color,
     )
 
-    st.markdown(
-        '<div class="chess360-header">'
-        f'<div><div class="chess360-title">{report["usuario"]}</div>'
-        '<div class="chess360-caption">'
-        f'{report["plataforma_principal"] or "Fuente local"} · '
-        f'{filtered_report["partidas_totales"]} partidas visibles'
-        "</div></div>"
-        f'<div class="chess360-chip">Fuente: '
-        f'{st.session_state.get("chess360_source", "PGN")}</div>'
-        "</div>",
-        unsafe_allow_html=True,
+    active_filters = [f"ritmo: {selected_rhythm}", f"color: {selected_color}"]
+    if filter_start is not None and filter_end is not None:
+        active_filters.insert(
+            0,
+            f"período: {filter_start.isoformat()} a {filter_end.isoformat()}",
+        )
+    st.caption(
+        f"Mostrando {filtered_report['partidas_totales']} de "
+        f"{report['partidas_totales']} partidas · "
+        + "Filtros activos: "
+        + " · ".join(active_filters)
     )
-
-    with st.expander("Exportar y comparar", expanded=False):
-        json_bytes = json.dumps(
-            report, ensure_ascii=False, indent=2
-        ).encode("utf-8")
-        st.download_button(
-            "Descargar informe JSON",
-            data=json_bytes,
-            file_name=f"chess360_{report['usuario']}.json",
-            mime="application/json",
+    st.caption(
+        "Los filtros afectan todas las pestañas analíticas; comparación, perfil "
+        "y exportaciones usan el informe completo."
+    )
+    if games_without_local_time:
+        st.caption(
+            f"{games_without_local_time} partidas sin hora exacta se mantienen "
+            "en los totales, pero no se asignan a un día local ni a un período."
         )
-        previous_file = st.file_uploader(
-            "Comparar con un informe JSON anterior",
-            type=["json"],
-            key="previous_report",
-        )
-        if previous_file:
-            try:
-                _render_comparison(json.load(previous_file), report)
-            except Exception as exc:
-                st.error(f"No se pudo leer el informe anterior: {exc}")
 
-    dashboard_tab, analysis_tab, games_tab = st.tabs(
-        ["Resumen", "Análisis y estudio", "Partidas"]
+    dashboard_tab, progress_tab, openings_tab, study_tab, games_tab = st.tabs(
+        ["Resumen", "Progreso", "Aperturas", "Estudio", "Partidas"]
     )
     with dashboard_tab:
-        _render_dashboard(filtered_report)
-    with analysis_tab:
-        with st.expander("Aperturas y repertorio", expanded=True):
-            _render_repertoire(filtered_report)
-        with st.expander("Posiciones problema", expanded=False):
-            _render_problem_positions(filtered_report)
-        with st.expander("Plan de estudio", expanded=True):
-            _render_study_plan(filtered_report)
+        _render_dashboard(filtered_report, "summary")
+        _render_external_profile(report)
+        if st.session_state.get("chess360_profile_error"):
+            st.warning(st.session_state["chess360_profile_error"])
         with st.expander("Espejo de estilo", expanded=False):
             _render_style(filtered_report)
-        with st.expander("Stockfish", expanded=False):
+        with st.expander("Exportar informe y comparar snapshots", expanded=False):
+            json_bytes = json.dumps(
+                report, ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            st.download_button(
+                "Descargar informe JSON",
+                data=json_bytes,
+                file_name=f"chess360_{report['usuario']}.json",
+                mime="application/json",
+            )
+            previous_file = st.file_uploader(
+                "Comparar con un informe JSON anterior",
+                type=["json"],
+                key="previous_report",
+            )
+            if previous_file:
+                try:
+                    _render_comparison(json.load(previous_file), report)
+                except Exception as exc:
+                    st.error(f"No se pudo leer el informe anterior: {exc}")
+    with progress_tab:
+        _render_dashboard(filtered_report, "progress")
+        _render_period_comparison(report, available_dates)
+    with openings_tab:
+        _render_dashboard(filtered_report, "openings")
+        _render_repertoire(filtered_report)
+    with study_tab:
+        study_plan_tab, problems_tab, engine_tab = st.tabs(
+            ["Plan de estudio", "Posiciones problema", "Stockfish"]
+        )
+        with study_plan_tab:
+            _render_study_plan(filtered_report)
+        with problems_tab:
+            _render_problem_positions(filtered_report)
+        with engine_tab:
             analyzed = [
                 (game["numero"], game["motor"])
                 for game in filtered_report.get("partidas", [])
@@ -1108,6 +1475,7 @@ def main() -> None:
                     "ACPL promedio",
                     f"{engine_frame['ACPL'].dropna().mean():.2f}"
                     if engine_frame["ACPL"].notna().any() else "N/D",
+                    help=f"Calculado sobre {engine_frame['ACPL'].notna().sum()} partidas.",
                 )
                 fig = px.scatter(
                     engine_frame,

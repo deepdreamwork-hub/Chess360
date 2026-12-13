@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chess360"
-version = "0.1.0"
+version = "0.2.0"
 description = "Analisis local de partidas de ajedrez con Streamlit, Plotly y Stockfish opcional"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,7 @@ dependencies = [
   "streamlit>=1.40",
   "plotly>=5.24",
   "pandas>=2.2",
+  "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

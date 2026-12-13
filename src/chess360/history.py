@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 from typing import Any
 
@@ -35,6 +35,7 @@ def snapshot(report: dict[str, Any], label: str | None = None) -> dict[str, Any]
     return {
         "label": label or datetime.now().isoformat(timespec="seconds"),
         "creado": datetime.now().isoformat(timespec="seconds"),
+        "zona_horaria": report.get("zona_horaria", "UTC"),
         "partidas": report.get("partidas_totales", 0),
         "victorias": report.get("victorias", 0),
         "derrotas": report.get("derrotas", 0),
@@ -59,6 +60,112 @@ def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str
         "victorias": after.get("victorias", 0) - before.get("victorias", 0),
         "derrotas": after.get("derrotas", 0) - before.get("derrotas", 0),
         "tablas": after.get("tablas", 0) - before.get("tablas", 0),
+    }
+
+
+def compare_periods(
+    report: dict[str, Any],
+    first_start: date,
+    first_end: date,
+    second_start: date,
+    second_end: date,
+) -> dict[str, Any]:
+    """Compara resultados y cambios de Elo en dos rangos locales."""
+    periods = []
+    for start, end in ((first_start, first_end), (second_start, second_end)):
+        if start > end:
+            raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
+        games = []
+        for game in report.get("partidas", []):
+            raw_date = game.get("fecha_local") or game.get("fecha_argentina")
+            if not raw_date:
+                continue
+            game_date = datetime.fromisoformat(raw_date).date()
+            if start <= game_date <= end:
+                games.append(game)
+
+        wins = sum(game.get("resultado") == "victoria" for game in games)
+        losses = sum(game.get("resultado") == "derrota" for game in games)
+        draws = sum(game.get("resultado") == "tabla" for game in games)
+        total = len(games)
+        ratings = [
+            (game.get("fecha_local") or game.get("fecha_argentina"), game["elo_jugador"])
+            for game in games
+            if game.get("elo_jugador") is not None
+        ]
+        ratings.sort(key=lambda item: item[0])
+        first_rating = ratings[0][1] if ratings else None
+        last_rating = ratings[-1][1] if ratings else None
+        engine_games = []
+        for game in games:
+            motor = game.get("motor") or {}
+            if motor.get("estado") == "analizado" and motor.get("acpl") is not None:
+                engine_games.append(motor)
+        acpl_values = [motor["acpl"] for motor in engine_games]
+        blunders = sum(len(motor.get("blunders") or []) for motor in engine_games)
+        periods.append({
+            "desde": start.isoformat(),
+            "hasta": end.isoformat(),
+            "partidas": total,
+            "victorias": wins,
+            "derrotas": losses,
+            "tablas": draws,
+            "efectividad_pct": round((wins + 0.5 * draws) / total * 100, 2)
+            if total else 0.0,
+            "elo_inicial": first_rating,
+            "elo_final": last_rating,
+            "variacion_elo": (
+                last_rating - first_rating
+                if len(ratings) >= 2
+                else None
+            ),
+            "partidas_con_motor": len(engine_games),
+            "acpl_promedio": round(sum(acpl_values) / len(acpl_values), 2)
+            if acpl_values else None,
+            "blunders_por_partida": round(blunders / len(engine_games), 2)
+            if engine_games else None,
+        })
+
+    first, second = periods
+    return {
+        "periodos": periods,
+        "diferencias": {
+            "partidas": second["partidas"] - first["partidas"],
+            "victorias": second["victorias"] - first["victorias"],
+            "derrotas": second["derrotas"] - first["derrotas"],
+            "tablas": second["tablas"] - first["tablas"],
+            "efectividad_puntos": round(
+                second["efectividad_pct"] - first["efectividad_pct"], 2
+            ),
+            "variacion_elo_puntos": (
+                round(second["variacion_elo"] - first["variacion_elo"], 2)
+                if (
+                    first["variacion_elo"] is not None
+                    and second["variacion_elo"] is not None
+                )
+                else None
+            ),
+            "acpl_puntos": (
+                round(second["acpl_promedio"] - first["acpl_promedio"], 2)
+                if (
+                    first["acpl_promedio"] is not None
+                    and second["acpl_promedio"] is not None
+                )
+                else None
+            ),
+            "blunders_por_partida": (
+                round(
+                    second["blunders_por_partida"]
+                    - first["blunders_por_partida"],
+                    2,
+                )
+                if (
+                    first["blunders_por_partida"] is not None
+                    and second["blunders_por_partida"] is not None
+                )
+                else None
+            ),
+        },
     }
 
 
@@ -117,9 +224,10 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "categoria", "sin_final_detectado"
         )
         finals.setdefault(category, Counter())[outcome] += 1
-        if game.get("fecha_argentina"):
+        game_date = game.get("fecha_local") or game.get("fecha_argentina")
+        if game_date:
             elo_history.append({
-                "fecha": game["fecha_argentina"],
+                "fecha": game_date,
                 "elo": game.get("elo_jugador"),
                 "resultado": outcome,
                 "ritmo": rhythm,
@@ -156,6 +264,7 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     total = wins + losses + draws
     merged = {
         "usuario": reports[0].get("usuario", "Jugador"),
+        "zona_horaria": reports[0].get("zona_horaria", "UTC"),
         "plataforma_principal": "multi_fuente",
         "partidas_totales": total,
         "victorias": wins,

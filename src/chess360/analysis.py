@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import chess
 import chess.pgn
@@ -24,7 +24,6 @@ from .history import game_fingerprint, snapshot
 from .study import recommend_study
 
 
-TZ_ARG = ZoneInfo("America/Argentina/Buenos_Aires")
 TZ_UTC = ZoneInfo("UTC")
 DAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 FRANJAS = [
@@ -92,18 +91,23 @@ def platform(headers: chess.pgn.Headers) -> str:
     return "otra"
 
 
-def local_date(headers: chess.pgn.Headers, incidents: list[str]) -> tuple[datetime | None, str]:
+def local_date(
+    headers: chess.pgn.Headers,
+    incidents: list[str],
+    user_timezone: ZoneInfo,
+) -> tuple[datetime | None, str]:
     date_text = (headers.get("Date") or "").strip()
     utc_date = (headers.get("UTCDate") or "").strip()
     hour_text = (headers.get("EndTime") or headers.get("UTCTime") or "").strip()
-    date_text = date_text if date_text not in {"", "????.??.??"} else utc_date
+    date_text = utc_date if utc_date not in {"", "????.??.??"} else date_text
     if date_text in {"", "????.??.??"}:
         return None, "Sin hora"
 
     hour_text = hour_text.split(" ")[0].strip()
     if hour_text in {"", "??:??:??"}:
         try:
-            return datetime.strptime(date_text, "%Y.%m.%d"), "Sin hora"
+            datetime.strptime(date_text, "%Y.%m.%d")
+            return None, "Sin hora"
         except ValueError as exc:
             incidents.append(f"Fecha invalida ('{date_text}'): {exc}")
             return None, "Sin hora"
@@ -111,15 +115,15 @@ def local_date(headers: chess.pgn.Headers, incidents: list[str]) -> tuple[dateti
         utc = datetime.strptime(
             f"{date_text} {hour_text}", "%Y.%m.%d %H:%M:%S"
         ).replace(tzinfo=TZ_UTC)
-        argentine = utc.astimezone(TZ_ARG)
-        hour = argentine.hour
+        local = utc.astimezone(user_timezone)
+        hour = local.hour
         if hour < 6:
-            return argentine, "Madrugada (00-05h)"
+            return local, "Madrugada (00-05h)"
         if hour < 12:
-            return argentine, "Mañana (06-11h)"
+            return local, "Mañana (06-11h)"
         if hour < 18:
-            return argentine, "Tarde (12-17h)"
-        return argentine, "Noche (18-23h)"
+            return local, "Tarde (12-17h)"
+        return local, "Noche (18-23h)"
     except ValueError as exc:
         incidents.append(f"Fecha/hora invalida ('{date_text} {hour_text}'): {exc}")
         return None, "Sin hora"
@@ -259,8 +263,13 @@ def analyze_pgn(
     engine_depth: int = 12,
     tilt_window_minutes: int = 3,
     tilt_streak: int = 2,
+    timezone_name: str = "UTC",
 ) -> dict[str, Any]:
     """Procesa un PGN completo y devuelve datos JSON serializables."""
+    try:
+        user_timezone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, TypeError) as exc:
+        raise ValueError(f"Zona horaria IANA no válida: {timezone_name}") from exc
     path = Path(pgn_path)
     target = username.strip().lower()
     incidents: list[str] = []
@@ -395,10 +404,14 @@ def analyze_pgn(
             losses_black += outcome == "derrota"
             draws_black += outcome == "tabla"
 
-        date_value, frange = local_date(game.headers, incidents)
+        date_value, frange = local_date(game.headers, incidents, user_timezone)
         if date_value is not None and date_value.tzinfo is not None:
-            date_value = date_value.astimezone(TZ_ARG).replace(tzinfo=None)
-        day = DAYS[date_value.weekday()] if date_value is not None else "Sin fecha"
+            date_value = date_value.astimezone(user_timezone).replace(tzinfo=None)
+        day = (
+            DAYS[date_value.weekday()]
+            if date_value is not None and frange != "Sin hora"
+            else "Sin fecha"
+        )
         for collection, key in ((days, day), (franges, frange)):
             collection[key]["partidas"] += 1
             collection[key][{"victoria": "victorias", "derrota": "derrotas",
@@ -617,7 +630,11 @@ def analyze_pgn(
             "huella": fingerprint,
             "ritmo": rhythm,
             "elo_jugador": player_elo,
-            "fecha_argentina": (
+            "fecha_pgn": (
+                (game.headers.get("UTCDate") or game.headers.get("Date") or "").strip()
+                or None
+            ),
+            "fecha_local": (
                 date_value.isoformat() if date_value is not None else None
             ),
             "franja_horaria": frange,
@@ -769,7 +786,7 @@ def analyze_pgn(
 
     report = {
         "usuario": username,
-        "zona_horaria": "America/Argentina/Buenos_Aires",
+        "zona_horaria": timezone_name,
         "plataforma_principal": platform_name,
         "partidas_totales": total,
         "victorias": wins,
