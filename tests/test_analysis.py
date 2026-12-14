@@ -313,6 +313,60 @@ def test_board_svg_uses_warm_chess_palette():
     assert "#769656" in svg
 
 
+def test_study_board_accepts_only_legal_moves():
+    import chess
+    from app import _legal_study_move, _study_legal_destinations
+
+    board = chess.Board()
+
+    assert _study_legal_destinations(board)["e2"] == ["e3", "e4"]
+    move = _legal_study_move(board, chess.E2, chess.E4)
+    assert move == chess.Move.from_uci("e2e4")
+    assert _legal_study_move(board, chess.E2, chess.E5) is None
+    board.push(move)
+    assert board.piece_at(chess.E4) == chess.Piece(chess.PAWN, chess.WHITE)
+
+    promotion_board = chess.Board("7k/P7/8/8/8/8/8/7K w - - 0 1")
+    assert _study_legal_destinations(promotion_board)["a7"] == ["a8"]
+
+
+def test_opening_chart_shows_stacked_results_and_record_at_bar_end():
+    from app import _opening_performance_chart
+
+    figure = _opening_performance_chart([
+        {
+            "nombre": "Apertura A",
+            "partidas": 9,
+            "victorias": 4,
+            "derrotas": 3,
+            "tablas": 2,
+            "victorias_pct": 44.44,
+        },
+        {
+            "nombre": "Apertura B",
+            "partidas": 2,
+            "victorias": 1,
+            "derrotas": 0,
+            "tablas": 1,
+            "victorias_pct": 50,
+        },
+    ])
+
+    assert figure.layout.barmode == "stack"
+    assert figure.layout.xaxis.title.text == "Número de partidas"
+    assert [trace.marker.color for trace in figure.data[:3]] == [
+        "#15803D",
+        "#DC2626",
+        "#94A3B8",
+    ]
+    assert [list(trace.x) for trace in figure.data[:3]] == [
+        [1, 4],
+        [0, 3],
+        [1, 2],
+    ]
+    assert list(figure.data[3].text) == ["1W/0L/1D", "4W/3L/2D"]
+
+
 def test_chesscom_gmt_endtime_and_tilt_dates(tmp_path):
     pgn = tmp_path / "games.pgn"
     pgn.write_text(

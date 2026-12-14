@@ -1,0 +1,27 @@
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+}
+
+body {
+  background: transparent;
+  overflow: hidden;
+}
+
+.board-card {
+  box-sizing: border-box;
+  width: min(525px, 62.5vw);
+  margin: 0 auto;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+}
+
+.cg-wrap {
+  width: 100%;
+  aspect-ratio: 1;
+}

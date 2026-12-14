@@ -18,5 +18,6 @@ data/
 *.json
 tp_python.py
 .DS_Store
+docs/
 
 

@@ -20,6 +20,7 @@ import chess
 import chess.svg
 
 from src.chess360.analysis import analyze_pgn
+from src.chess360.chessground_component import chessground_board
 from src.chess360.downloader import download_history, fetch_player_stats
 from src.chess360.engine import find_stockfish
 from src.chess360.history import compare_periods, compare_snapshots, merge_reports
@@ -125,6 +126,9 @@ st.markdown(
         color: #0F172A;
     }
     .chess360-board {
+        width: 62.5%;
+        max-width: 525px;
+        margin: 0 auto;
         background: #FFFFFF;
         border: 1px solid var(--chess360-border);
         border-radius: 14px;
@@ -419,6 +423,70 @@ def _style_chart(fig: go.Figure) -> go.Figure:
     return fig
 
 
+def _opening_performance_chart(opening_data: list[dict[str, Any]]) -> go.Figure:
+    openings = sorted(
+        opening_data,
+        key=lambda item: item.get("partidas", 0),
+        reverse=True,
+    )[:12]
+    openings.sort(key=lambda item: item.get("partidas", 0))
+    names = [item["nombre"] for item in openings]
+    result_series = (
+        ("victorias", "Victorias", "#15803D"),
+        ("derrotas", "Derrotas", "#DC2626"),
+        ("tablas", "Tablas", "#94A3B8"),
+    )
+    figure = go.Figure()
+    for key, label, color in result_series:
+        figure.add_trace(go.Bar(
+            name=label,
+            x=[item.get(key, 0) for item in openings],
+            y=names,
+            orientation="h",
+            marker_color=color,
+            hovertemplate=f"%{{y}}<br>{label}: %{{x}} partidas<extra></extra>",
+        ))
+
+    totals = [
+        item.get("victorias", 0) + item.get("derrotas", 0) + item.get("tablas", 0)
+        for item in openings
+    ]
+    max_total = max(totals, default=0)
+    padding = max(max_total * 0.025, 0.25)
+    figure.add_trace(go.Scatter(
+        x=[total + padding for total in totals],
+        y=names,
+        text=[
+            f"{item.get('victorias', 0)}W/{item.get('derrotas', 0)}L/"
+            f"{item.get('tablas', 0)}D"
+            for item in openings
+        ],
+        mode="text",
+        textposition="middle right",
+        textfont={"color": "#0F172A", "size": 12},
+        showlegend=False,
+        hoverinfo="skip",
+        cliponaxis=False,
+    ))
+    figure.update_layout(
+        barmode="stack",
+        title="Partidas por apertura y resultado",
+        xaxis={
+            "title": "Número de partidas",
+            "range": [0, max_total + padding * 5],
+            "rangemode": "tozero",
+        },
+        yaxis={
+            "title": "Apertura",
+            "categoryorder": "array",
+            "categoryarray": names,
+            "autorange": "reversed",
+        },
+        legend_title_text="Resultado",
+    )
+    return figure
+
+
 def _board_svg(fen: str, last_move: dict[str, Any] | None = None) -> str:
     board = chess.Board(fen)
     move = None
@@ -441,11 +509,104 @@ def _board_svg(fen: str, last_move: dict[str, Any] | None = None) -> str:
     )
 
 
+def _legal_study_move(
+    board: chess.Board,
+    from_square: chess.Square,
+    to_square: chess.Square,
+) -> chess.Move | None:
+    candidates = [
+        move for move in board.legal_moves
+        if move.from_square == from_square and move.to_square == to_square
+    ]
+    if not candidates:
+        return None
+    return next(
+        (move for move in candidates if move.promotion == chess.QUEEN),
+        candidates[0],
+    )
+
+
+def _study_legal_destinations(board: chess.Board) -> dict[str, list[str]]:
+    destinations: dict[str, list[str]] = {}
+    for move in board.legal_moves:
+        origin = chess.square_name(move.from_square)
+        destination = chess.square_name(move.to_square)
+        squares = destinations.setdefault(origin, [])
+        if destination not in squares:
+            squares.append(destination)
+    return destinations
+
+
+def _render_interactive_board(fen: str, position_key: str) -> None:
+    board_state_key = f"study_board_state_{position_key}"
+    initial_fen_key = f"{board_state_key}_initial"
+    last_move_key = f"{board_state_key}_last_move"
+    handled_action_key = f"{board_state_key}_handled_action"
+    position_changed = st.session_state.get(initial_fen_key) != fen
+    if position_changed:
+        st.session_state[board_state_key] = fen
+        st.session_state[initial_fen_key] = fen
+        st.session_state[last_move_key] = None
+        st.session_state[handled_action_key] = None
+    board = chess.Board(st.session_state[board_state_key])
+
+    if st.button("Reiniciar posición", key=f"{board_state_key}_reset"):
+        st.session_state[board_state_key] = fen
+        st.session_state[last_move_key] = None
+        st.rerun()
+
+    action = chessground_board(
+        fen=board.fen(),
+        turn_color="white" if board.turn else "black",
+        dests=_study_legal_destinations(board),
+        last_move=st.session_state[last_move_key],
+        check=board.is_check(),
+        key=f"chessground_{position_key}",
+    )
+    if action is None:
+        return
+
+    action_id = action.get("id")
+    if not isinstance(action_id, str):
+        st.warning("Chessground devolvió una acción sin identificador.")
+        return
+    if position_changed:
+        st.session_state[handled_action_key] = action_id
+        return
+    if action_id == st.session_state[handled_action_key]:
+        return
+    st.session_state[handled_action_key] = action_id
+
+    origin = action.get("from")
+    destination = action.get("to")
+    if not isinstance(origin, str) or not isinstance(destination, str):
+        st.warning("Chessground devolvió un movimiento con formato inválido.")
+        return
+    try:
+        move = _legal_study_move(
+            board,
+            chess.parse_square(origin),
+            chess.parse_square(destination),
+        )
+    except ValueError:
+        move = None
+    if move is None:
+        st.warning("El movimiento no es legal; se conservó la posición.")
+        return
+
+    board.push(move)
+    st.session_state[board_state_key] = board.fen()
+    st.session_state[last_move_key] = [origin, destination]
+    st.rerun()
+
+
 def _render_position(
     fen: str,
     title: str,
     move: dict[str, Any] | None = None,
     solution: dict[str, Any] | None = None,
+    interactive: bool = False,
+    interaction_key: str = "position",
 ) -> None:
     board = chess.Board(fen)
     st.markdown(f"**{title}**")
@@ -457,10 +618,13 @@ def _render_position(
             else ""
         )
     )
-    st.markdown(
-        f'<div class="chess360-board">{_board_svg(fen, move)}</div>',
-        unsafe_allow_html=True,
-    )
+    if interactive:
+        _render_interactive_board(fen, interaction_key)
+    else:
+        st.markdown(
+            f'<div class="chess360-board">{_board_svg(fen, move)}</div>',
+            unsafe_allow_html=True,
+        )
     if solution:
         with st.expander("Mostrar solución sugerida"):
             st.write(
@@ -544,28 +708,7 @@ def _render_dashboard(report: dict[str, Any], section: str = "summary") -> None:
         if not opening_data:
             st.info("No se encontraron códigos ECO en el PGN.")
             return
-        opening_frame = pd.DataFrame(opening_data).sort_values(
-            "partidas", ascending=False
-        ).head(12)
-        fig = px.bar(
-            opening_frame.sort_values("victorias_pct"),
-            x="victorias_pct",
-            y="nombre",
-            orientation="h",
-            text="partidas",
-            title="Porcentaje de victorias · volumen en barras",
-            labels={
-                "victorias_pct": "Victorias (%)",
-                "nombre": "Apertura",
-                "partidas": "Partidas",
-            },
-        )
-        fig.update_traces(
-            texttemplate="%{text} partidas",
-            textposition="outside",
-            cliponaxis=False,
-        )
-        fig.update_layout(xaxis_range=[0, 110])
+        fig = _opening_performance_chart(opening_data)
         st.plotly_chart(_style_chart(fig), use_container_width=True)
         return
 
@@ -822,6 +965,10 @@ def _render_problem_positions(report: dict[str, Any]) -> None:
             f"Problema · partida {selected_problem['partida']} · ply "
             f"{selected_problem['ply']}",
             solution=selected_problem.get("mejor_jugada"),
+            interactive=True,
+            interaction_key=(
+                f"problem_{selected_problem['partida']}_{selected_problem['ply']}"
+            ),
         )
 
 
@@ -1111,6 +1258,11 @@ def _render_study_plan(report: dict[str, Any]) -> None:
                     f"Problema · partida {positions[position]['partida']} · ply "
                     f"{positions[position]['ply']}",
                     solution=positions[position].get("mejor_jugada"),
+                    interactive=True,
+                    interaction_key=(
+                        f"study_{positions[position]['partida']}_"
+                        f"{positions[position]['ply']}"
+                    ),
                 )
 
     from src.chess360.study import study_pgn

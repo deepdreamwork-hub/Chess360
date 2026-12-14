@@ -19,7 +19,8 @@ aperturas, tiempo, finales y errores en informes accionables.
   clasificadas y casuales.
 - Análisis opcional con Stockfish: ACPL, inaccuracies, mistakes, blunders y puntos de quiebre.
 - Repertorio, desviaciones teóricas y posiciones problema.
-- Plan de estudio y PGN editable de posiciones críticas.
+- Plan de estudio con tablero interactivo Chessground para arrastrar piezas y
+  validar movimientos legales localmente; PGN editable de posiciones críticas.
 - Exportación JSON/CSV y dashboard PNG.
 - Aplicación Streamlit local con secciones independientes y tableros SVG;
   ajustes avanzados, FEN y soluciones se muestran bajo demanda.
@@ -29,6 +30,9 @@ aperturas, tiempo, finales y errores en informes accionables.
 Los PGN cargados se procesan en el equipo del usuario. Chess360 no usa una base
 de datos remota ni publica partidas. Las descargas de Lichess o Chess.com son
 opcionales y usan sus APIs públicas.
+
+Chessground y sus recursos visuales se incluyen localmente bajo GPL-3.0-or-later;
+el tablero no carga JavaScript ni imágenes desde servicios externos.
 
 La zona horaria se elige explícitamente en la aplicación; UTC y las zonas IANA
 disponibles pueden seleccionarse. El país del perfil no se usa para inferirla.

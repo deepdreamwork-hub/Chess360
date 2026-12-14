@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chess360"
-version = "0.2.0"
+version = "0.3.0"
 description = "Analisis local de partidas de ajedrez con Streamlit, Plotly y Stockfish opcional"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,6 +33,19 @@ chess360 = "src.chess360.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.chess360" = [
+  "components/chessground/index.html",
+  "components/chessground/component.js",
+  "components/chessground/theme.css",
+  "components/chessground/vendor/chessground/LICENSE",
+  "components/chessground/vendor/chessground/README.md",
+  "components/chessground/vendor/chessground/package.json",
+  "components/chessground/vendor/chessground/assets/*.css",
+  "components/chessground/vendor/chessground/dist/chessground.min.js",
+  "components/chessground/vendor/chessground/src/*.ts",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
