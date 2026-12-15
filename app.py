@@ -600,6 +600,16 @@ def _render_interactive_board(fen: str, position_key: str) -> None:
     st.rerun()
 
 
+def _solution_move(solution: Any) -> str | None:
+    if not isinstance(solution, dict):
+        return None
+    for key in ("san", "uci"):
+        move = solution.get(key)
+        if isinstance(move, str) and move.strip():
+            return move
+    return None
+
+
 def _render_position(
     fen: str,
     title: str,
@@ -625,11 +635,12 @@ def _render_position(
             f'<div class="chess360-board">{_board_svg(fen, move)}</div>',
             unsafe_allow_html=True,
         )
-    if solution:
+    solution_move = _solution_move(solution)
+    if solution_move:
         with st.expander("Mostrar solución sugerida"):
             st.write(
                 f"Mejor jugada según Stockfish: "
-                f"{solution.get('san') or solution.get('uci') or 'N/D'}"
+                f"{solution_move}"
             )
     with st.expander("Ver FEN técnico"):
         st.code(fen, language="text")
@@ -960,11 +971,14 @@ def _render_problem_positions(report: dict[str, Any]) -> None:
         value=False,
         key="show_problem_board",
     ):
+        solution = selected_problem.get("mejor_jugada")
+        if not _solution_move(solution):
+            solution = None
         _render_position(
             selected_problem["fen"],
             f"Problema · partida {selected_problem['partida']} · ply "
             f"{selected_problem['ply']}",
-            solution=selected_problem.get("mejor_jugada"),
+            solution=solution,
             interactive=True,
             interaction_key=(
                 f"problem_{selected_problem['partida']}_{selected_problem['ply']}"

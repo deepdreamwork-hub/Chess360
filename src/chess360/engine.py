@@ -55,6 +55,7 @@ def analyze_with_stockfish(
             if move is None:
                 continue
             if board.turn == player:
+                fen_before = board.fen()
                 before = engine.analyse(board, chess.engine.Limit(depth=depth))
                 score_before = before["score"].pov(player).score(mate_score=10000)
                 best_move = before["pv"][0] if before.get("pv") else None
@@ -71,7 +72,7 @@ def analyze_with_stockfish(
                     "fase": _phase(ply),
                     "perdida_peones": round(loss, 2),
                     "evaluacion_peones": round(float(score_after) / 100.0, 2),
-                    "fen": board.fen(),
+                    "fen": fen_before,
                     "mejor_jugada": (
                         {"uci": best_move.uci(), "san": best_move_san}
                         if best_move is not None

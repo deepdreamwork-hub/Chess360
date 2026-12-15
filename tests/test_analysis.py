@@ -113,6 +113,70 @@ def test_stockfish_discovery():
     assert resolved is None or resolved.endswith("stockfish")
 
 
+def test_engine_problem_uses_position_before_analyzed_move(monkeypatch):
+    import io
+    from src.chess360 import engine as engine_module
+
+    class FakeScore:
+        def __init__(self, value):
+            self.value = value
+
+        def pov(self, player):
+            return self
+
+        def score(self, mate_score):
+            return self.value
+
+    class FakeEngine:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            ply = board.ply()
+            value = -200 if ply == 5 else 100
+            move = (
+                board.parse_san("Bb5")
+                if ply == 4
+                else next(iter(board.legal_moves))
+            )
+            return {"score": FakeScore(value), "pv": [move]}
+
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: FakeEngine(),
+    )
+    game = chess.pgn.read_game(io.StringIO(
+        "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 *"
+    ))
+
+    result = engine_module.analyze_with_stockfish(
+        game,
+        is_white=True,
+        stockfish_path="/fake/stockfish",
+        depth=1,
+    )
+
+    problem = result["posiciones_problema"][0]
+    problem_board = chess.Board(problem["fen"])
+    solution = chess.Move.from_uci(problem["mejor_jugada"]["uci"])
+    assert problem_board.turn == chess.WHITE
+    assert solution in problem_board.legal_moves
+    assert problem["mejor_jugada"]["san"] == problem_board.san(solution)
+    break_point_board = chess.Board(problem["fen"])
+    break_point_board.push(solution)
+    assert result["puntos_quiebre"] == [{
+        "ply": 5,
+        "fase": "apertura",
+        "cambio_centipeones": 300.0,
+        "evaluacion_peones": -2.0,
+        "fen": break_point_board.fen(),
+    }]
+
+
 def test_acpl_loss_uses_same_player_perspective():
     from src.chess360.engine import _loss_in_pawns
 
@@ -303,6 +367,52 @@ def test_streamlit_report_sections_render(tmp_path):
         "Resumen", "Progreso", "Aperturas", "Estudio",
     ]
     assert rendered_tab_labels[-1] == "Partidas"
+
+
+def test_problem_position_without_solution_does_not_fail(monkeypatch):
+    from contextlib import nullcontext
+    from app import _render_problem_positions
+    import app
+
+    report = {
+        "posiciones_problema": [
+            {
+                "partida": 1,
+                "tipo": "blunder",
+                "fase": "medio_juego",
+                "ply": 20,
+                "fen": "8/8/8/8/8/8/8/K6k w - - 0 1",
+                "perdida_peones": 2.0,
+                "mejor_jugada": {"san": "Kb2", "uci": "a1b2"},
+            },
+            {
+                "partida": 2,
+                "tipo": "presion_reloj",
+                "fase": "medio_juego",
+                "ply": 22,
+                "fen": "8/8/8/8/8/8/8/K6k w - - 0 1",
+                "perdida_peones": 0.0,
+            },
+        ],
+    }
+
+    monkeypatch.setattr(app.st, "dataframe", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app.st, "markdown", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app.st, "caption", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app.st, "code", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app.st, "write", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app.st, "expander", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(app, "_render_interactive_board", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        app.st,
+        "selectbox",
+        lambda label, options, **kwargs: (
+            "Todos" if label == "Filtrar tipo" else 1
+        ),
+    )
+    monkeypatch.setattr(app.st, "checkbox", lambda *args, **kwargs: True)
+
+    _render_problem_positions(report)
 
 
 def test_board_svg_uses_warm_chess_palette():
