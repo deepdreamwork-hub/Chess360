@@ -1,4 +1,8 @@
-from src.chess360.analysis import analyze_pgn, effectiveness
+from src.chess360.analysis import (
+    analyze_pgn,
+    classify_time_control,
+    effectiveness,
+)
 from src.chess360.metrics import (
     add_percentages,
     classify_endgame,
@@ -91,6 +95,39 @@ def test_interactive_board_keeps_initial_orientation_after_move(monkeypatch):
 
 def test_effectiveness_draw():
     assert effectiveness(2, 1, 1) == 62.5
+
+
+def test_classify_time_control_by_estimated_time():
+    cases = {
+        "10+0": "bala",
+        "15+10": "blitz",
+        "120+1": "bala",
+        "180+0": "blitz",
+        "180+2": "blitz",
+        "300+0": "blitz",
+        "300+0:5400+30": "blitz",
+        "600+0": "rapida",
+        "600+5": "rapida",
+        "900+10": "rapida",
+        "1800+0": "rapida",
+        "1800.1+0": "clasica",
+        "5400+30": "clasica",
+        "40/5400+30": "clasica",
+        "1/86400": "correspondencia",
+        "-": "sin_tiempo",
+        "?": "sin_tiempo",
+        "*": "sin_tiempo",
+        None: "sin_tiempo",
+        "": "sin_tiempo",
+        "abc": "sin_tiempo",
+        "-10+0": "sin_tiempo",
+    }
+
+    for control, expected in cases.items():
+        incidents = []
+        assert classify_time_control(control, incidents) == expected
+        if control in {"abc", "-10+0"}:
+            assert incidents
 
 
 def test_corrupt_game_does_not_stop_pgn(tmp_path):

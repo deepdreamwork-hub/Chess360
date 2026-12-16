@@ -19,7 +19,7 @@ import streamlit as st
 import chess
 import chess.svg
 
-from src.chess360.analysis import analyze_pgn
+from src.chess360.analysis import RITMOS, analyze_pgn
 from src.chess360.chessground_component import chessground_board
 from src.chess360.downloader import download_history, fetch_player_stats
 from src.chess360.engine import find_stockfish
@@ -274,10 +274,7 @@ def _filter_report(
         return output
 
     colors = category_counts("color", ["Blancas", "Negras"])
-    rhythms = category_counts(
-        "ritmo",
-        ["bala", "blitz", "rapida", "correspondencia", "sin_tiempo"],
-    )
+    rhythms = category_counts("ritmo", RITMOS)
     elo_by_rhythm: dict[str, dict[str, Any]] = {}
     for game in filtered:
         raw_date = _game_local_date(game)

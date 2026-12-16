@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -33,7 +34,9 @@ FRANJAS = [
     "Noche (18-23h)",
     "Sin hora",
 ]
-RITMOS = ["bala", "blitz", "rapida", "correspondencia", "sin_tiempo"]
+RITMOS = [
+    "bala", "blitz", "rapida", "clasica", "correspondencia", "sin_tiempo",
+]
 
 
 def effectiveness(wins: int, losses: int, draws: int) -> float:
@@ -60,23 +63,58 @@ def numpy_stats(values: Iterable[float]) -> dict[str, Any]:
 
 
 def classify_time_control(control: str | None, incidents: list[str]) -> str:
-    if control is None:
-        return "sin_tiempo"
-    value = control.strip()
-    if value in {"", "-", "?"}:
+    """Clasifica el reloj PGN estimando segundos como base + 40 incrementos.
+
+    Menos de 180 segundos es bala; de 180 a menos de 600, blitz; de 600 a
+    1800 inclusive, rapida; y más de 1800, clasica. En controles jugadas/
+    segundos, 3600 segundos o más por jugada es correspondencia; las etapas
+    más cortas usan la misma fórmula. Solo se toma la primera etapa separada
+    por dos puntos.
+    """
+    if control is None or (
+        isinstance(control, str) and control.strip() in {"", "-", "?", "*"}
+    ):
         return "sin_tiempo"
     try:
-        if "/" in value:
-            return "correspondencia"
-        base = value.split("+", 1)[0].strip()
-        seconds = float(base)
-        if 20 <= seconds < 180:
+        if not isinstance(control, str):
+            raise TypeError("TimeControl debe ser texto")
+        stage = control.split(":", 1)[0].strip()
+        base, separator, increment_text = stage.partition("+")
+        if "+" in increment_text:
+            raise ValueError("incremento invalido")
+        increment = float(increment_text) if separator else 0.0
+        if not isfinite(increment) or increment < 0:
+            raise ValueError("incremento negativo o no finito")
+
+        if "/" in base:
+            moves_text, base_text = base.split("/", 1)
+            moves = float(moves_text)
+            base_seconds = float(base_text)
+            if (
+                not isfinite(moves)
+                or not isfinite(base_seconds)
+                or moves <= 0
+                or not moves.is_integer()
+                or base_seconds < 0
+            ):
+                raise ValueError("etapa por bloques invalida")
+            if base_seconds / moves >= 3600:
+                return "correspondencia"
+        else:
+            base_seconds = float(base)
+            if not isfinite(base_seconds) or base_seconds < 0:
+                raise ValueError("tiempo base negativo o no finito")
+
+        estimated_seconds = base_seconds + 40 * increment
+        if not isfinite(estimated_seconds):
+            raise ValueError("tiempo estimado no finito")
+        if estimated_seconds < 180:
             return "bala"
-        if 180 <= seconds < 600:
+        if estimated_seconds < 600:
             return "blitz"
-        if 600 <= seconds <= 5400:
+        if estimated_seconds <= 1800:
             return "rapida"
-        return "correspondencia"
+        return "clasica"
     except (ValueError, TypeError) as exc:
         incidents.append(f"TimeControl invalido ('{control}'): {exc}")
         return "sin_tiempo"
