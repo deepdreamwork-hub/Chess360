@@ -13,6 +13,18 @@ import chess
 import chess.pgn
 
 
+def _analyze_c60_deviation(tmp_path):
+    pgn_path = tmp_path / "c60-deviation.pgn"
+    pgn_path.write_text(
+        '[Event "Friendly"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Result "1-0"]\n[ECO "C60"]\n[TimeControl "300+0"]\n'
+        '[Date "2026.01.05"]\n[UTCDate "2026.01.05"]\n'
+        '[UTCTime "12:00:00"]\n\n1. e4 e5 2. Nf3 Nc6 3. c4 1-0\n',
+        encoding="utf-8",
+    )
+    return analyze_pgn(pgn_path, "Alice", timezone_name="UTC")
+
+
 def _analyze_pgn_from_san(tmp_path, san_moves, username, white="Alice"):
     game = chess.pgn.Game()
     game.headers.update({
@@ -34,6 +46,89 @@ def _analyze_pgn_from_san(tmp_path, san_moves, username, white="Alice"):
         encoding="utf-8",
     )
     return analyze_pgn(pgn_path, username)
+
+
+def test_filter_report_preserves_repertoire_deviation_for_all_filters(tmp_path):
+    from app import _filter_report
+
+    report = _analyze_c60_deviation(tmp_path)
+    for rhythm, color in (("Todos", "Todos"), ("blitz", "Blancas")):
+        filtered = _filter_report(report, None, None, rhythm, color)
+
+        assert filtered["repertorio"][0]["desviaciones"] == [
+            {"jugada": "c4", "partidas": 1},
+        ]
+        assert filtered["repertorio"][0]["ultimas_jugadas_teoricas"] == [
+            {"jugada": "Nc6", "partidas": 1},
+        ]
+
+
+def test_filter_report_applies_individual_date_bounds_and_keeps_undated_games(
+    tmp_path,
+):
+    from datetime import date
+    from app import _filter_report
+
+    report = _analyze_c60_deviation(tmp_path)
+    game = report["partidas"][0]
+    before = {**game, "fecha_local": "2026-01-04T12:00:00"}
+    after = {**game, "fecha_local": "2026-01-06T12:00:00"}
+    undated = {**game, "fecha_local": None, "fecha_argentina": None}
+    report["partidas"] = [before, game, after, undated]
+
+    starting = _filter_report(
+        report, date(2026, 1, 5), None, "Todos", "Todos",
+    )
+    ending = _filter_report(
+        report, None, date(2026, 1, 5), "Todos", "Todos",
+    )
+    unbounded = _filter_report(report, None, None, "Todos", "Todos")
+
+    assert [item["fecha_local"] for item in starting["partidas"]] == [
+        "2026-01-05T12:00:00", "2026-01-06T12:00:00",
+    ]
+    assert [item["fecha_local"] for item in ending["partidas"]] == [
+        "2026-01-04T12:00:00", "2026-01-05T12:00:00",
+    ]
+    assert len(unbounded["partidas"]) == 4
+    assert undated in unbounded["partidas"]
+
+
+def test_filtered_heatmap_uses_spanish_weekday_without_strftime(monkeypatch, tmp_path):
+    from datetime import datetime
+    import app
+    from src.chess360 import analysis
+
+    report = _analyze_c60_deviation(tmp_path)
+
+    class ParsedDate:
+        def __init__(self, value):
+            self.value = value
+
+        def date(self):
+            return self.value.date()
+
+        def weekday(self):
+            return self.value.weekday()
+
+        def strftime(self, _format):
+            raise AssertionError("El día de semana no debe depender de strftime")
+
+    class DateTimeWithoutStrftime:
+        @staticmethod
+        def fromisoformat(value):
+            return ParsedDate(datetime.fromisoformat(value))
+
+    monkeypatch.setattr(app, "datetime", DateTimeWithoutStrftime)
+    monkeypatch.setattr(analysis, "datetime", DateTimeWithoutStrftime)
+
+    from app import _filter_report
+
+    filtered = _filter_report(
+        report, None, None, "Todos", "Todos",
+    )
+
+    assert "Lunes" in filtered["mapa_calor"]
 
 
 def test_chessground_board_passes_orientation_with_white_default(monkeypatch):
@@ -205,6 +300,56 @@ def test_opening_name_and_deviation():
     deviation = repertoire_deviation("C60", ["e4", "e5", "Nf3", "Nc6", "c4"])
     assert deviation["ultima_jugada_teorica"] == "Nc6"
     assert deviation["desviacion"] == "c4"
+
+
+def test_opening_name_from_chess_com_urls_omits_move_sequences():
+    first_scotch_url = (
+        "https://www.chess.com/openings/"
+        "Four-Knights-Game-Scotch-Variation-Accepted-5.Nxd4-Bc5-6.Be3"
+    )
+    later_scotch_url = (
+        "https://www.chess.com/openings/"
+        "Four-Knights-Game-Scotch-Variation-Accepted"
+        "...8.O-O-Re8-9.Bg5-h6-10.Bh4"
+    )
+
+    assert name_from_eco("", first_scotch_url) == (
+        "Four Knights Game Scotch Variation Accepted"
+    )
+    assert name_from_eco("", later_scotch_url) == (
+        "Four Knights Game Scotch Variation Accepted"
+    )
+    assert name_from_eco(
+        "",
+        "https://www.chess.com/openings/"
+        "Sicilian-Defense-OKelly-Venice-System...4.d4-d5-5.exd5-exd5-6.Bd3",
+    ) == "Sicilian Defense OKelly Venice System"
+    assert name_from_eco(
+        "",
+        "https://www.chess.com/openings/Queens-Pawn-Opening-1...d6",
+    ) == "Queens Pawn Opening"
+    assert name_from_eco(
+        "",
+        "https://www.chess.com/openings/Queens-Pawn-Opening-4...Nf6",
+    ) == "Queens Pawn Opening"
+    assert name_from_eco(
+        "",
+        "https://www.chess.com/openings/"
+        "Caro-Kann-Defense-Advance-Short-Variation-With-4-Nf3...e6",
+    ) == "Caro Kann Defense Advance Short Variation"
+    assert name_from_eco(
+        "", "https://www.chess.com/openings/sicilian-defense",
+    ) == "Sicilian Defense"
+    assert name_from_eco(
+        "", "https://www.chess.com/openings/-1...d6",
+    ) == "1...d6"
+
+
+def test_opening_name_keeps_eco_and_empty_url_fallbacks():
+    assert name_from_eco(
+        "C60", "https://www.chess.com/openings/Other-Name-1.e4",
+    ) == "Apertura española"
+    assert name_from_eco("", "") == "Apertura sin nombre"
 
 
 def test_opening_deviation_uses_exact_position_after_opening_plies(tmp_path):

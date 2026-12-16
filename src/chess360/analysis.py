@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
 from typing import Any, Iterable
@@ -42,6 +42,214 @@ RITMOS = [
 def effectiveness(wins: int, losses: int, draws: int) -> float:
     total = wins + losses + draws
     return 0.0 if total == 0 else float(((wins + 0.5 * draws) / total) * 100)
+
+
+def _game_local_date(game: dict[str, Any]) -> str | None:
+    return game.get("fecha_local") or game.get("fecha_argentina")
+
+
+def filter_report(
+    report: dict[str, Any],
+    start_date: date | None,
+    end_date: date | None,
+    rhythm: str,
+    color: str,
+) -> dict[str, Any]:
+    filtered = []
+    for game in report.get("partidas", []):
+        if rhythm != "Todos" and game.get("ritmo") != rhythm:
+            continue
+        if color != "Todos" and game.get("color") != color:
+            continue
+        raw_date = _game_local_date(game)
+        if (start_date is not None or end_date is not None) and not raw_date:
+            continue
+        if raw_date and (start_date is not None or end_date is not None):
+            game_date = datetime.fromisoformat(raw_date).date()
+            if start_date is not None and game_date < start_date:
+                continue
+            if end_date is not None and game_date > end_date:
+                continue
+        filtered.append(game)
+
+    wins = sum(game["resultado"] == "victoria" for game in filtered)
+    losses = sum(game["resultado"] == "derrota" for game in filtered)
+    draws = sum(game["resultado"] == "tabla" for game in filtered)
+    total = len(filtered)
+
+    def category_counts(field: str, values: list[str]) -> dict[str, dict[str, Any]]:
+        output = {}
+        for value in values:
+            matches = [game for game in filtered if game.get(field) == value]
+            if not matches:
+                continue
+            won = sum(game["resultado"] == "victoria" for game in matches)
+            lost = sum(game["resultado"] == "derrota" for game in matches)
+            tied = sum(game["resultado"] == "tabla" for game in matches)
+            count = len(matches)
+            output[value] = {
+                "partidas": count,
+                "victorias": won,
+                "derrotas": lost,
+                "tablas": tied,
+                "victorias_pct": round(won / count * 100, 2),
+                "derrotas_pct": round(lost / count * 100, 2),
+                "tablas_pct": round(tied / count * 100, 2),
+            }
+        return output
+
+    colors = category_counts("color", ["Blancas", "Negras"])
+    rhythms = category_counts("ritmo", RITMOS)
+    elo_by_rhythm: dict[str, dict[str, Any]] = {}
+    for game in filtered:
+        raw_date = _game_local_date(game)
+        if game.get("elo_jugador") is None or not raw_date:
+            continue
+        elo_by_rhythm.setdefault(game["ritmo"], {"historial": []})[
+            "historial"
+        ].append({
+            "fecha": raw_date,
+            "elo": game["elo_jugador"],
+            "resultado": game["resultado"],
+        })
+    for values in elo_by_rhythm.values():
+        values["historial"].sort(key=lambda item: item["fecha"])
+        values["partidas"] = len(values["historial"])
+
+    openings: dict[str, dict[str, int]] = {}
+    for game in filtered:
+        name = game.get("opening") or game.get("apertura") or "Sin clasificar"
+        item = openings.setdefault(
+            name,
+            {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0},
+        )
+        item["partidas"] += 1
+        item[{
+            "victoria": "victorias",
+            "derrota": "derrotas",
+            "tabla": "tablas",
+        }[game["resultado"]]] += 1
+    opening_report = []
+    for name, item in openings.items():
+        opening_report.append({
+            "nombre": name,
+            **item,
+            "victorias_pct": round(item["victorias"] / item["partidas"] * 100, 2),
+            "derrotas_pct": round(item["derrotas"] / item["partidas"] * 100, 2),
+            "tablas_pct": round(item["tablas"] / item["partidas"] * 100, 2),
+        })
+    opening_report.sort(key=lambda item: item["partidas"], reverse=True)
+
+    heatmap: dict[str, dict[str, dict[str, int]]] = {}
+    for game in filtered:
+        raw_date = _game_local_date(game)
+        day = (
+            DAYS[datetime.fromisoformat(raw_date).weekday()]
+            if raw_date and game.get("franja_horaria") != "Sin hora"
+            else "Sin fecha"
+        )
+        period = game.get("franja_horaria", "Sin hora")
+        bucket = heatmap.setdefault(day, {}).setdefault(
+            period,
+            {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0},
+        )
+        bucket["partidas"] += 1
+        bucket[{
+            "victoria": "victorias",
+            "derrota": "derrotas",
+            "tabla": "tablas",
+        }[game["resultado"]]] += 1
+
+    repertoire_results: dict[str, dict[str, Any]] = {}
+    for game in filtered:
+        name = game.get("opening") or game.get("apertura") or "Sin clasificar"
+        item = repertoire_results.setdefault(
+            name,
+            {"partidas": 0, "desviaciones": Counter(), "ultima_teorica": Counter()},
+        )
+        item["partidas"] += 1
+        deviation = repertoire_deviation(
+            game.get("eco") or "",
+            game.get("movimientos_san", []),
+        )
+        if deviation["desviacion"]:
+            item["desviaciones"][deviation["desviacion"]] += 1
+        if deviation["ultima_jugada_teorica"]:
+            item["ultima_teorica"][deviation["ultima_jugada_teorica"]] += 1
+    repertoire = [
+        {
+            "nombre": name,
+            "partidas": item["partidas"],
+            "desviaciones": [
+                {"jugada": move, "partidas": count}
+                for move, count in item["desviaciones"].most_common(10)
+            ],
+            "ultimas_jugadas_teoricas": [
+                {"jugada": move, "partidas": count}
+                for move, count in item["ultima_teorica"].most_common(10)
+            ],
+        }
+        for name, item in repertoire_results.items()
+    ]
+    repertoire.sort(key=lambda item: item["partidas"], reverse=True)
+
+    problem_positions = [
+        item
+        for game in filtered
+        for item in game.get("posiciones_problema", [])
+    ]
+    captures = sum(game.get("capturas", 0) for game in filtered)
+    checks = sum(game.get("jaques", 0) for game in filtered)
+    castled = sum(
+        bool(game.get("patrones", {}).get("enroque", {}).get("ply"))
+        for game in filtered
+    )
+    preferred_rhythm = max(
+        rhythms,
+        key=lambda name: rhythms[name]["partidas"],
+        default="sin_tiempo",
+    )
+    preferred_share = (
+        rhythms.get(preferred_rhythm, {}).get("partidas", 0) / total * 100
+        if total else 0
+    )
+    filtered_report = dict(report)
+    filtered_report.update({
+        "partidas_totales": total,
+        "victorias": wins,
+        "derrotas": losses,
+        "tablas": draws,
+        "efectividad_pct": round((wins + 0.5 * draws) / total * 100, 2)
+        if total else 0,
+        "por_color": colors,
+        "por_ritmo": rhythms,
+        "elo_por_ritmo": elo_by_rhythm,
+        "rendimiento_opening": opening_report,
+        "repertorio": repertoire,
+        "mapa_calor": heatmap,
+        "posiciones_problema": problem_positions,
+        "puntos_quiebre_motor": [
+            item
+            for game in filtered
+            for item in game.get("motor", {}).get("puntos_quiebre", [])
+        ],
+        "perfil_estilo": {
+            "agresividad_tactica": round(
+                min(100.0, (captures + checks) / total * 10), 1
+            ) if total else 0,
+            "capturas_por_partida": round(captures / total, 2) if total else 0,
+            "jaques_por_partida": round(checks / total, 2) if total else 0,
+            "solidez_enroque_pct": round(castled / total * 100, 2) if total else 0,
+            "ritmo_preferido": preferred_rhythm,
+            "conversion_final_pct": round(wins / total * 100, 2) if total else 0,
+            "efectividad_pct": round((wins + 0.5 * draws) / total * 100, 2)
+            if total else 0,
+            "preferencia_ritmo_pct": round(preferred_share, 2),
+        },
+        "partidas": filtered,
+    })
+    filtered_report["plan_estudio"] = recommend_study(filtered_report)
+    return filtered_report
 
 
 def numpy_stats(values: Iterable[float]) -> dict[str, Any]:

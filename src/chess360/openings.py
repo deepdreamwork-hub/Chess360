@@ -49,10 +49,23 @@ def name_from_eco(eco: str, eco_url: str = "") -> str:
         return OPENING_NAMES[code]
     if eco_url:
         slug = urlparse(eco_url).path.rstrip("/").split("/")[-1]
+        move_sequence = re.search(
+            r"(?:-{1,3}\d+(?:\.{1,3}|-)|\.{2,}\d+\.|-With-\d+-)",
+            slug,
+            flags=re.IGNORECASE,
+        )
+        if move_sequence:
+            opening_slug = slug[:move_sequence.start()].rstrip("-_.")
+            if opening_slug:
+                slug = opening_slug
+
         words = re.sub(r"[-_]+", " ", slug)
-        words = re.sub(r"(?<!^)(?=[A-Z])", " ", words)
-        if words:
-            return words.strip().title()
+        words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", words)
+        cleaned_words = " ".join(words.split())
+        if cleaned_words:
+            return " ".join(
+                word[0].upper() + word[1:] for word in cleaned_words.split()
+            )
     return "Apertura sin nombre"
 
 
