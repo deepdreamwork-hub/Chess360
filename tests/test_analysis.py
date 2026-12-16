@@ -6,6 +6,30 @@ from src.chess360.metrics import (
 )
 from src.chess360.openings import name_from_eco, repertoire_deviation
 import chess
+import chess.pgn
+
+
+def _analyze_pgn_from_san(tmp_path, san_moves, username, white="Alice"):
+    game = chess.pgn.Game()
+    game.headers.update({
+        "White": white,
+        "Black": "Bob" if white.lower() == username.lower() else username,
+        "Result": "1-0",
+        "ECO": "B70",
+    })
+    board = game.board()
+    node = game
+    for san in san_moves:
+        move = board.parse_san(san)
+        node = node.add_variation(move)
+        board.push(move)
+
+    pgn_path = tmp_path / "deviation.pgn"
+    pgn_path.write_text(
+        game.accept(chess.pgn.StringExporter()),
+        encoding="utf-8",
+    )
+    return analyze_pgn(pgn_path, username)
 
 
 def test_chessground_board_passes_orientation_with_white_default(monkeypatch):
@@ -144,6 +168,67 @@ def test_opening_name_and_deviation():
     deviation = repertoire_deviation("C60", ["e4", "e5", "Nf3", "Nc6", "c4"])
     assert deviation["ultima_jugada_teorica"] == "Nc6"
     assert deviation["desviacion"] == "c4"
+
+
+def test_opening_deviation_uses_exact_position_after_opening_plies(tmp_path):
+    moves = [
+        "e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
+        "b3", "g6", "Ne6", "Nxe4", "Nxf8", "Kxf8",
+    ]
+    report = _analyze_pgn_from_san(tmp_path, moves, "Alice")
+
+    problem = next(
+        item for item in report["posiciones_problema"]
+        if item["tipo"] == "desviacion_apertura"
+    )
+    expected_board = chess.Board()
+    for san in moves[:8]:
+        expected_board.push_san(san)
+
+    assert problem["ply"] == 9
+    assert problem["fen"] == expected_board.fen()
+    assert chess.Board(problem["fen"]).turn == chess.WHITE
+    assert len(report["partidas"][0]["posiciones_fen"]) < len(moves)
+
+
+def test_opening_deviation_fen_is_before_own_deviation(tmp_path):
+    report = _analyze_pgn_from_san(tmp_path, ["e4", "d5"], "Bob")
+
+    problem = next(
+        item for item in report["posiciones_problema"]
+        if item["tipo"] == "desviacion_apertura"
+    )
+    expected_board = chess.Board()
+    expected_board.push_san("e4")
+
+    assert problem["ply"] == 2
+    assert problem["fen"] == expected_board.fen()
+    assert chess.Board(problem["fen"]).turn == chess.BLACK
+
+
+def test_opening_deviation_fen_is_after_opponent_deviation(tmp_path):
+    report = _analyze_pgn_from_san(tmp_path, ["e4", "e5"], "Alice")
+
+    problem = next(
+        item for item in report["posiciones_problema"]
+        if item["tipo"] == "desviacion_apertura"
+    )
+    expected_board = chess.Board()
+    expected_board.push_san("e4")
+    expected_board.push_san("e5")
+
+    assert problem["ply"] == 2
+    assert problem["fen"] == expected_board.fen()
+    assert chess.Board(problem["fen"]).turn == chess.WHITE
+
+
+def test_unknown_opening_line_does_not_create_deviation_problem(tmp_path):
+    report = _analyze_pgn_from_san(tmp_path, ["d4", "d5"], "Alice")
+
+    assert not any(
+        item["tipo"] == "desviacion_apertura"
+        for item in report["posiciones_problema"]
+    )
 
 
 def test_downloader_rejects_unknown_site(tmp_path):

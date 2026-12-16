@@ -158,6 +158,22 @@ def moving_effectiveness(results: Iterable[str], window: int = 10) -> dict[str, 
     }
 
 
+def _opening_deviation_fen(
+    game: chess.pgn.Game,
+    is_white: bool,
+    deviation_ply: int,
+) -> str:
+    board = game.board()
+    player_color = chess.WHITE if is_white else chess.BLACK
+    for ply, node in enumerate(game.mainline(), start=1):
+        if ply == deviation_ply:
+            if board.turn != player_color:
+                board.push(node.move)
+            return board.fen()
+        board.push(node.move)
+    raise ValueError(f"No se encontró la jugada de desviación en ply {deviation_ply}")
+
+
 def analyze_game(
     game: chess.pgn.Game,
     is_white: bool,
@@ -583,17 +599,14 @@ def analyze_pgn(
                 "fen": entry["fen"],
                 "perdida_peones": None,
             })
-        if deviation["desviacion"]:
-            deviation_ply = min(
-                max(1, (deviation["ply_teorico"] or 0) + 1),
-                len(game_analysis["posiciones_fen"]),
-            )
+        if deviation["linea_conocida"] and deviation["desviacion"]:
+            deviation_ply = (deviation["ply_teorico"] or 0) + 1
             problem_positions.append({
                 "partida": game_number,
                 "tipo": "desviacion_apertura",
                 "ply": deviation_ply,
                 "fase": "apertura",
-                "fen": game_analysis["posiciones_fen"][deviation_ply - 1]["fen"],
+                "fen": _opening_deviation_fen(game, is_white, deviation_ply),
                 "perdida_peones": None,
             })
         game_analysis["posiciones_problema"] = problem_positions
