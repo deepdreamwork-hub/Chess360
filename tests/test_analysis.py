@@ -8,6 +8,63 @@ from src.chess360.openings import name_from_eco, repertoire_deviation
 import chess
 
 
+def test_chessground_board_passes_orientation_with_white_default(monkeypatch):
+    from src.chess360 import chessground_component
+
+    calls = []
+    monkeypatch.setattr(
+        chessground_component,
+        "_COMPONENT",
+        lambda **arguments: calls.append(arguments),
+    )
+    arguments = {
+        "fen": chess.STARTING_FEN,
+        "turn_color": "white",
+        "dests": {},
+        "last_move": None,
+        "check": False,
+        "key": "orientation-test",
+    }
+
+    chessground_component.chessground_board(**arguments, orientation="white")
+    chessground_component.chessground_board(**arguments, orientation="black")
+    chessground_component.chessground_board(**arguments)
+
+    assert [call["orientation"] for call in calls] == [
+        "white", "black", "white",
+    ]
+
+
+def test_interactive_board_keeps_initial_orientation_after_move(monkeypatch):
+    import app as app_module
+
+    initial_fen = "4k3/8/8/8/8/8/8/4K3 b - - 0 1"
+    session_state = {}
+    actions = iter([
+        None,
+        {"id": "black-move", "from": "e8", "to": "e7"},
+        None,
+    ])
+    rendered = []
+
+    def fake_chessground_board(**arguments):
+        rendered.append(arguments)
+        return next(actions)
+
+    monkeypatch.setattr(app_module.st, "session_state", session_state)
+    monkeypatch.setattr(app_module.st, "button", lambda *args, **kwargs: False)
+    monkeypatch.setattr(app_module.st, "rerun", lambda: None)
+    monkeypatch.setattr(app_module, "chessground_board", fake_chessground_board)
+
+    app_module._render_interactive_board(initial_fen, "orientation-test")
+    app_module._render_interactive_board(initial_fen, "orientation-test")
+    app_module._render_interactive_board(initial_fen, "orientation-test")
+
+    assert rendered[0]["orientation"] == "black"
+    assert rendered[-1]["turn_color"] == "white"
+    assert rendered[-1]["orientation"] == "black"
+
+
 def test_effectiveness_draw():
     assert effectiveness(2, 1, 1) == 62.5
 

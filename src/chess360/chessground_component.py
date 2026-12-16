@@ -22,10 +22,11 @@ def chessground_board(
     last_move: list[str] | None,
     check: bool,
     key: str,
+    orientation: str = "white",
 ) -> dict[str, Any] | None:
     return _COMPONENT(
         fen=fen,
-        orientation="white",
+        orientation=orientation,
         turnColor=turn_color,
         dests=dests,
         lastMove=last_move,

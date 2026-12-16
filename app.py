@@ -542,6 +542,7 @@ def _render_interactive_board(fen: str, position_key: str) -> None:
     initial_fen_key = f"{board_state_key}_initial"
     last_move_key = f"{board_state_key}_last_move"
     handled_action_key = f"{board_state_key}_handled_action"
+    initial_board = chess.Board(fen)
     position_changed = st.session_state.get(initial_fen_key) != fen
     if position_changed:
         st.session_state[board_state_key] = fen
@@ -562,6 +563,7 @@ def _render_interactive_board(fen: str, position_key: str) -> None:
         last_move=st.session_state[last_move_key],
         check=board.is_check(),
         key=f"chessground_{position_key}",
+        orientation="white" if initial_board.turn else "black",
     )
     if action is None:
         return
