@@ -33,6 +33,42 @@ def _material_counts(board: chess.Board) -> dict[str, int]:
     }
 
 
+def is_endgame_board(board: chess.Board) -> bool:
+    """Detecta finales por material, incluidos los finales puros de damas."""
+    counts = _material_counts(board)
+    minors = counts["bishops"] + counts["knights"]
+    non_pawn_material = (
+        counts["queens"] * 9
+        + counts["rooks"] * 5
+        + minors * 3
+    )
+    without_queens = (
+        counts["queens"] == 0
+        and non_pawn_material <= 16
+        and counts["pawns"] <= 10
+    )
+    queens_only = (
+        counts["queens"] > 0
+        and counts["rooks"] == 0
+        and minors == 0
+        and counts["pawns"] <= 10
+    )
+    return without_queens or queens_only
+
+
+def classify_phase(
+    board: chess.Board,
+    ply: int,
+    endgame_reached: bool = False,
+) -> str:
+    """Clasifica fase por material y jugada, manteniendo el final alcanzado."""
+    if endgame_reached or is_endgame_board(board):
+        return "final"
+    if ply <= 20:
+        return "apertura"
+    return "medio_juego"
+
+
 def classify_endgame(board: chess.Board) -> str:
     counts = _material_counts(board)
     queens = counts["queens"]
@@ -63,22 +99,11 @@ def classify_endgame(board: chess.Board) -> str:
 
 
 def endgame_entry_from_board(board: chess.Board, ply: int) -> dict:
-    counts = _material_counts(board)
-    non_pawn_material = (
-        counts["queens"] * 9
-        + counts["rooks"] * 5
-        + counts["bishops"] * 3
-        + counts["knights"] * 3
-    )
-    if (
-        counts["queens"] == 0
-        and non_pawn_material <= 16
-        and counts["pawns"] <= 10
-    ):
+    if is_endgame_board(board):
         return {
             "detectado": True,
             "ply": ply,
-            "fase": "final" if ply > 40 else "medio_juego",
+            "fase": "final",
             "categoria": classify_endgame(board),
             "fen": board.fen(),
         }
@@ -139,6 +164,7 @@ def analyze_heuristic_patterns(game: chess.pgn.Game, is_white: bool) -> dict:
     castling_plies: list[int] = []
     phase_times = {"apertura": [], "medio": [], "final": []}
     previous_clock: float | None = None
+    endgame_reached = False
     piece_names = {
         chess.PAWN: "peon", chess.KNIGHT: "caballo", chess.BISHOP: "alfil",
         chess.ROOK: "torre", chess.QUEEN: "dama", chess.KING: "rey",
@@ -148,6 +174,8 @@ def analyze_heuristic_patterns(game: chess.pgn.Game, is_white: bool) -> dict:
         move = node.move
         if move is None:
             continue
+        phase = classify_phase(board, ply, endgame_reached)
+        phase_key = "medio" if phase == "medio_juego" else phase
         if board.turn == player:
             piece = board.piece_at(move.from_square)
             if piece is not None:
@@ -161,8 +189,7 @@ def analyze_heuristic_patterns(game: chess.pgn.Game, is_white: bool) -> dict:
                     clock = float(clock)
                     if previous_clock is not None:
                         consumed = max(0.0, previous_clock - clock)
-                        phase = "apertura" if ply <= 20 else "medio" if ply <= 40 else "final"
-                        phase_times[phase].append(consumed)
+                        phase_times[phase_key].append(consumed)
                     previous_clock = clock
             except (TypeError, ValueError):
                 pass
@@ -170,6 +197,10 @@ def analyze_heuristic_patterns(game: chess.pgn.Game, is_white: bool) -> dict:
                 castling_late = ply > 20
                 castling_plies.append(ply)
         board.push(move)
+        endgame_reached = (
+            endgame_reached
+            or classify_phase(board, ply, endgame_reached) == "final"
+        )
 
     repeated = [{"pieza_casilla": key, "movimientos": count}
                 for key, count in repeated_pieces.items() if count >= 3]

@@ -62,6 +62,7 @@ TYPE_PRIORITY = {
 
 
 def _phase_from_ply(ply: int | None) -> str:
+    """Respaldo para problemas importados que no traen una fase calculada."""
     if ply is None:
         return "medio_juego"
     if ply <= 20:

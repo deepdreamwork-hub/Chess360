@@ -7,7 +7,9 @@ from src.chess360.metrics import (
     add_percentages,
     classify_endgame,
     endgame_entry_from_board,
+    analyze_heuristic_patterns,
 )
+from src.chess360 import metrics as metrics_module
 from src.chess360.openings import name_from_eco, repertoire_deviation
 import chess
 import chess.pgn
@@ -393,6 +395,96 @@ def test_endgame_entry_uses_transition_not_final_position():
     assert entry["fase"] == "final"
 
 
+def test_endgame_phase_is_based_on_material_even_at_ply_24():
+    board = chess.Board(None)
+    board.set_piece_at(chess.E1, chess.Piece(chess.KING, chess.WHITE))
+    board.set_piece_at(chess.E8, chess.Piece(chess.KING, chess.BLACK))
+    board.set_piece_at(chess.A1, chess.Piece(chess.ROOK, chess.WHITE))
+    board.set_piece_at(chess.A8, chess.Piece(chess.ROOK, chess.BLACK))
+    board.set_piece_at(chess.C1, chess.Piece(chess.BISHOP, chess.WHITE))
+    board.set_piece_at(chess.B8, chess.Piece(chess.KNIGHT, chess.BLACK))
+
+    entry = endgame_entry_from_board(board, 24)
+
+    assert entry["detectado"] is True
+    assert entry["fase"] == "final"
+    assert metrics_module.classify_phase(board, 24) == "final"
+
+
+def test_long_game_with_full_material_remains_middlegame_at_ply_50():
+    board = chess.Board()
+
+    assert metrics_module.classify_phase(board, 50) == "medio_juego"
+    assert endgame_entry_from_board(board, 50)["detectado"] is False
+
+
+def test_phase_stays_endgame_after_later_material_increases():
+    board = chess.Board()
+
+    assert metrics_module.classify_phase(board, 50, endgame_reached=True) == "final"
+
+
+def test_queen_only_endgame_is_detected_as_dama():
+    board = chess.Board(None)
+    board.set_piece_at(chess.E1, chess.Piece(chess.KING, chess.WHITE))
+    board.set_piece_at(chess.E8, chess.Piece(chess.KING, chess.BLACK))
+    board.set_piece_at(chess.A1, chess.Piece(chess.QUEEN, chess.WHITE))
+    board.set_piece_at(chess.A8, chess.Piece(chess.QUEEN, chess.BLACK))
+    board.set_piece_at(chess.B2, chess.Piece(chess.PAWN, chess.WHITE))
+    board.set_piece_at(chess.B7, chess.Piece(chess.PAWN, chess.BLACK))
+
+    entry = endgame_entry_from_board(board, 24)
+
+    assert entry["detectado"] is True
+    assert entry["categoria"] == "dama"
+    assert entry["fase"] == "final"
+
+
+def _game_with_move_cycles(board, plies, cycles):
+    game = chess.pgn.Game()
+    if board is not None:
+        game.setup(board)
+    current_board = game.board()
+    node = game
+    move_counts = {chess.WHITE: 0, chess.BLACK: 0}
+    for _ in range(plies):
+        color = current_board.turn
+        move_index = move_counts[color] % len(cycles[color])
+        move = current_board.parse_san(cycles[color][move_index])
+        node = node.add_variation(move)
+        current_board.push(move)
+        move_counts[color] += 1
+        node.set_clock(600 - move_counts[color] * 5)
+    return game
+
+
+def test_heuristic_time_phases_follow_endgame_material():
+    endgame_board = chess.Board(None)
+    endgame_board.set_piece_at(chess.A1, chess.Piece(chess.KING, chess.WHITE))
+    endgame_board.set_piece_at(chess.H8, chess.Piece(chess.KING, chess.BLACK))
+    endgame_board.set_piece_at(chess.B2, chess.Piece(chess.PAWN, chess.WHITE))
+    endgame_board.set_piece_at(chess.G7, chess.Piece(chess.PAWN, chess.BLACK))
+    short_game = _game_with_move_cycles(
+        endgame_board,
+        25,
+        {chess.WHITE: ("Ka2", "Ka1"), chess.BLACK: ("Kh7", "Kh8")},
+    )
+    long_game = _game_with_move_cycles(
+        chess.Board(),
+        50,
+        {chess.WHITE: ("Na3", "Nb1"), chess.BLACK: ("Na6", "Nb8")},
+    )
+
+    short_phases = analyze_heuristic_patterns(short_game, True)["tiempo_por_fase"]
+    long_phases = analyze_heuristic_patterns(long_game, True)["tiempo_por_fase"]
+
+    assert short_phases["final"]["movimientos"] == 12
+    assert short_phases["medio"]["movimientos"] == 0
+    assert long_phases["apertura"]["movimientos"] == 9
+    assert long_phases["medio"]["movimientos"] == 15
+    assert long_phases["final"]["movimientos"] == 0
+
+
 def test_truncated_game_is_reported_and_excluded(tmp_path):
     pgn = tmp_path / "truncated.pgn"
     pgn.write_text(
@@ -670,6 +762,62 @@ def _analyze_with_mocked_scores(monkeypatch, pgn, scores):
         stockfish_path="/fake/stockfish",
         depth=1,
     )
+
+
+def test_engine_phase_uses_material_for_evaluations_and_breakpoints(monkeypatch):
+    from src.chess360 import engine as engine_module
+
+    class FakeEngine:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            score = _FakeEngineScore(400 if board.ply() in (24, 27) else 0)
+            return {"score": score, "pv": [next(iter(board.legal_moves))]}
+
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: FakeEngine(),
+    )
+    endgame_board = chess.Board(None)
+    endgame_board.set_piece_at(chess.A1, chess.Piece(chess.KING, chess.WHITE))
+    endgame_board.set_piece_at(chess.H8, chess.Piece(chess.KING, chess.BLACK))
+    endgame_board.set_piece_at(chess.B2, chess.Piece(chess.PAWN, chess.WHITE))
+    endgame_board.set_piece_at(chess.G7, chess.Piece(chess.PAWN, chess.BLACK))
+    short_game = _game_with_move_cycles(
+        endgame_board,
+        27,
+        {chess.WHITE: ("Ka2", "Ka1"), chess.BLACK: ("Kh7", "Kh8")},
+    )
+    long_game = _game_with_move_cycles(
+        chess.Board(),
+        50,
+        {chess.WHITE: ("Na3", "Nb1"), chess.BLACK: ("Na6", "Nb8")},
+    )
+
+    short_result = engine_module.analyze_with_stockfish(
+        short_game, True, "/fake/stockfish", depth=1
+    )
+    long_result = engine_module.analyze_with_stockfish(
+        long_game, True, "/fake/stockfish", depth=1
+    )
+
+    assert next(
+        item for item in short_result["posiciones_problema"] if item["ply"] == 25
+    )["fase"] == "final"
+    assert next(
+        item for item in short_result["puntos_quiebre"] if item["ply"] == 27
+    )["fase"] == "final"
+    assert next(
+        item for item in long_result["posiciones_problema"] if item["ply"] == 25
+    )["fase"] == "medio_juego"
+    assert next(
+        item for item in long_result["puntos_quiebre"] if item["ply"] == 27
+    )["fase"] == "medio_juego"
 
 
 def test_acpl_loss_uses_same_player_perspective():

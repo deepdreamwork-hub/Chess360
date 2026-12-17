@@ -7,18 +7,12 @@ from pathlib import Path
 import chess
 import chess.engine
 
+from .metrics import classify_phase
+
 
 # Evaluations are capped at +/-10 pawns; +/-7 pawns count as a decided position.
 MAX_EVAL_CP = 1000
 DECIDED_EVAL_CP = 700
-
-
-def _phase(ply: int) -> str:
-    if ply <= 20:
-        return "apertura"
-    if ply <= 40:
-        return "medio_juego"
-    return "final"
 
 
 def _loss_in_pawns(score_before: int, score_after: int) -> float:
@@ -79,11 +73,13 @@ def analyze_with_stockfish(
         losses: list[float] = []
         breakpoints: list[dict] = []
         previous_score: float | None = None
+        endgame_reached = False
 
         for ply, node in enumerate(game.mainline(), start=1):
             move = node.move
             if move is None:
                 continue
+            phase = classify_phase(board, ply, endgame_reached)
             if board.turn == player:
                 fen_before = board.fen()
                 before = engine.analyse(board, chess.engine.Limit(depth=depth))
@@ -97,7 +93,7 @@ def analyze_with_stockfish(
                 losses.append(loss)
                 evaluations.append({
                     "ply": ply,
-                    "fase": _phase(ply),
+                    "fase": phase,
                     "perdida_peones": round(loss, 2),
                     "evaluacion_peones": round(float(score_after) / 100.0, 2),
                     "mate_en": mate_after,
@@ -113,7 +109,7 @@ def analyze_with_stockfish(
                     if swing >= 300:
                         breakpoints.append({
                             "ply": ply,
-                            "fase": _phase(ply),
+                            "fase": phase,
                             "cambio_centipeones": round(float(swing), 1),
                             "evaluacion_peones": round(float(score_after) / 100.0, 2),
                             "fen": board.fen(),
@@ -121,6 +117,10 @@ def analyze_with_stockfish(
                 previous_score = score_after
             else:
                 board.push(move)
+            endgame_reached = (
+                endgame_reached
+                or classify_phase(board, ply, endgame_reached) == "final"
+            )
 
     acpl = sum(losses) / len(losses) if losses else None
     inaccuracies = [item for item in evaluations if 0.5 <= item["perdida_peones"] < 1.0]
