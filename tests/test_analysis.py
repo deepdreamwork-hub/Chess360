@@ -720,7 +720,7 @@ def test_engine_problem_uses_position_before_analyzed_move(monkeypatch):
             ply = board.ply()
             value = -200 if ply == 5 else 100
             move = (
-                board.parse_san("Bb5")
+                board.parse_san("Bc4")
                 if ply == 4
                 else next(iter(board.legal_moves))
             )
@@ -749,7 +749,7 @@ def test_engine_problem_uses_position_before_analyzed_move(monkeypatch):
     assert solution in problem_board.legal_moves
     assert problem["mejor_jugada"]["san"] == problem_board.san(solution)
     break_point_board = chess.Board(problem["fen"])
-    break_point_board.push(solution)
+    break_point_board.push(break_point_board.parse_san("Bb5"))
     assert result["puntos_quiebre"] == [{
         "ply": 5,
         "fase": "apertura",
@@ -813,6 +813,161 @@ def _analyze_with_mocked_scores(monkeypatch, pgn, scores):
     )
 
 
+def _game_from_fen_with_move(fen, san):
+    game = chess.pgn.Game()
+    game.setup(chess.Board(fen))
+    move = game.board().parse_san(san)
+    game.add_variation(move)
+    return game, move
+
+
+def test_executed_checkmate_is_not_classified_as_a_blunder(monkeypatch):
+    from src.chess360 import engine as engine_module
+
+    fen = "3k4/7Q/1R6/8/8/8/3K4/8 w - - 0 57"
+    game, move = _game_from_fen_with_move(fen, "Rb8#")
+
+    class FakeEngine:
+        def __init__(self):
+            self.terminal_analyses = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            if board.is_checkmate():
+                self.terminal_analyses += 1
+                return {"score": _FakeEngineScore(mate=0), "pv": []}
+            return {
+                "score": _FakeEngineScore(mate=1),
+                "pv": [move],
+            }
+
+    fake_engine = FakeEngine()
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: fake_engine,
+    )
+
+    result = engine_module.analyze_with_stockfish(
+        game, True, "/fake/stockfish", depth=1
+    )
+
+    assert result["posiciones_problema"] == []
+    assert result["blunders"] == []
+    assert result["acpl"] == 0.0
+    assert fake_engine.terminal_analyses == 0
+
+
+def test_real_stockfish_accepts_executed_checkmate_when_available():
+    import pytest
+    from src.chess360.engine import analyze_with_stockfish, find_stockfish
+
+    stockfish_path = find_stockfish()
+    if stockfish_path is None:
+        pytest.skip("Stockfish no está disponible")
+
+    game, _ = _game_from_fen_with_move(
+        "3k4/7Q/1R6/8/8/8/3K4/8 w - - 0 57", "Rb8#"
+    )
+    result = analyze_with_stockfish(game, True, stockfish_path, depth=8)
+
+    assert result["posiciones_problema"] == []
+    assert result["blunders"] == []
+    assert result["acpl"] == 0.0
+
+
+def test_stalemate_after_decisive_advantage_is_a_blunder(monkeypatch):
+    from src.chess360 import engine as engine_module
+
+    game, move = _game_from_fen_with_move(
+        "k7/8/1QK5/8/8/8/8/8 w - - 0 1", "Qc7"
+    )
+
+    class FakeEngine:
+        def __init__(self):
+            self.terminal_analyses = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            if board.is_stalemate():
+                self.terminal_analyses += 1
+                return {"score": _FakeEngineScore(0), "pv": []}
+            return {"score": _FakeEngineScore(900), "pv": [move]}
+
+    fake_engine = FakeEngine()
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: fake_engine,
+    )
+
+    result = engine_module.analyze_with_stockfish(
+        game, True, "/fake/stockfish", depth=1
+    )
+
+    assert result["posiciones_problema"][0]["tipo"] == "blunder"
+    assert result["blunders"][0]["evaluacion_peones"] == 0.0
+    assert result["blunders"][0]["mate_en"] is None
+    assert fake_engine.terminal_analyses == 0
+
+
+def test_playing_exact_best_move_has_no_false_loss(monkeypatch):
+    from src.chess360 import engine as engine_module
+
+    game, move = _game_from_fen_with_move(chess.STARTING_FEN, "e4")
+
+    class FakeEngine:
+        def __init__(self):
+            self.scores = iter([600, 400])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            return {
+                "score": _FakeEngineScore(next(self.scores)),
+                "pv": [move],
+            }
+
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: FakeEngine(),
+    )
+
+    result = engine_module.analyze_with_stockfish(
+        game, True, "/fake/stockfish", depth=1
+    )
+
+    assert result["acpl"] == 0.0
+    assert result["posiciones_problema"] == []
+    assert result["blunders"] == []
+
+
+def test_zero_mate_score_is_not_inverted():
+    from src.chess360.engine import MAX_EVAL_CP, _score_for_player
+
+    centipawns, mate_in = _score_for_player(
+        _FakeEngineScore(mate=0), chess.WHITE
+    )
+
+    assert centipawns == MAX_EVAL_CP
+    assert mate_in == 0
+
+
 def test_engine_phase_uses_material_for_evaluations_and_breakpoints(monkeypatch):
     from src.chess360 import engine as engine_module
 
@@ -824,8 +979,15 @@ def test_engine_phase_uses_material_for_evaluations_and_breakpoints(monkeypatch)
             return False
 
         def analyse(self, board, limit):
-            score = _FakeEngineScore(400 if board.ply() in (24, 27) else 0)
-            return {"score": score, "pv": [next(iter(board.legal_moves))]}
+            target_plies = (4, 7) if len(board.piece_map()) == 4 else (24, 27)
+            score = _FakeEngineScore(
+                400 if board.ply() in target_plies else 0
+            )
+            played_move = played_moves.get(board.fen())
+            best_move = next(
+                move for move in board.legal_moves if move != played_move
+            )
+            return {"score": score, "pv": [best_move]}
 
     monkeypatch.setattr(
         engine_module.chess.engine.SimpleEngine,
@@ -839,14 +1001,28 @@ def test_engine_phase_uses_material_for_evaluations_and_breakpoints(monkeypatch)
     endgame_board.set_piece_at(chess.G7, chess.Piece(chess.PAWN, chess.BLACK))
     short_game = _game_with_move_cycles(
         endgame_board,
-        27,
+        7,
         {chess.WHITE: ("Ka2", "Ka1"), chess.BLACK: ("Kh7", "Kh8")},
     )
-    long_game = _game_with_move_cycles(
-        chess.Board(),
-        50,
-        {chess.WHITE: ("Na3", "Nb1"), chess.BLACK: ("Na6", "Nb8")},
-    )
+    long_game = chess.pgn.Game()
+    long_board = long_game.board()
+    long_node = long_game
+    for san in (
+        "a3", "a6", "b3", "b6", "c3", "c6", "d3", "d6",
+        "e3", "e6", "f3", "f6", "g3", "g6", "h3", "h6",
+        "a4", "a5", "b4", "b5", "c4", "c5", "d4", "d5",
+        "e4", "e5", "f4",
+    ):
+        move = long_board.parse_san(san)
+        long_node = long_node.add_variation(move)
+        long_board.push(move)
+
+    played_moves = {}
+    for game in (short_game, long_game):
+        board = game.board()
+        for node in game.mainline():
+            played_moves[board.fen()] = node.move
+            board.push(node.move)
 
     short_result = engine_module.analyze_with_stockfish(
         short_game, True, "/fake/stockfish", depth=1
@@ -856,10 +1032,10 @@ def test_engine_phase_uses_material_for_evaluations_and_breakpoints(monkeypatch)
     )
 
     assert next(
-        item for item in short_result["posiciones_problema"] if item["ply"] == 25
+        item for item in short_result["posiciones_problema"] if item["ply"] == 5
     )["fase"] == "final"
     assert next(
-        item for item in short_result["puntos_quiebre"] if item["ply"] == 27
+        item for item in short_result["puntos_quiebre"] if item["ply"] == 7
     )["fase"] == "final"
     assert next(
         item for item in long_result["posiciones_problema"] if item["ply"] == 25

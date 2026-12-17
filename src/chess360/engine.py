@@ -36,7 +36,7 @@ def _score_for_player(
     player_score = score.pov(player)
     mate_in = player_score.mate() if player_score.is_mate() else None
     if mate_in is not None:
-        centipawns = MAX_EVAL_CP if mate_in > 0 else -MAX_EVAL_CP
+        centipawns = MAX_EVAL_CP if mate_in >= 0 else -MAX_EVAL_CP
         return centipawns, int(mate_in)
 
     centipawns = player_score.score(mate_score=MAX_EVAL_CP)
@@ -87,9 +87,25 @@ def analyze_with_stockfish(
                 best_move = before["pv"][0] if before.get("pv") else None
                 best_move_san = board.san(best_move) if best_move else None
                 board.push(move)
-                after = engine.analyse(board, chess.engine.Limit(depth=depth))
-                score_after, mate_after = _score_for_player(after["score"], player)
-                loss = _loss_in_pawns(score_before, score_after)
+                if board.is_checkmate():
+                    score_after, mate_after = MAX_EVAL_CP, 0
+                elif board.is_game_over():
+                    score_after, mate_after = 0, None
+                else:
+                    after = engine.analyse(
+                        board, chess.engine.Limit(depth=depth)
+                    )
+                    score_after, mate_after = _score_for_player(
+                        after["score"], player
+                    )
+                if (
+                    best_move is not None
+                    and move == best_move
+                    and not board.is_stalemate()
+                ):
+                    loss = 0.0
+                else:
+                    loss = _loss_in_pawns(score_before, score_after)
                 losses.append(loss)
                 evaluations.append({
                     "ply": ply,

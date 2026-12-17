@@ -39,6 +39,7 @@
   internos de cada partida PGN.
 - Las descargas de Chess.com no generan archivos vacíos, conservan lo ya
   descargado ante interrupciones y reintentan fallos transitorios.
+- Bug en análisis de jaque mate, las jugadas hechas por el usuario que resultaron en mate ya no aparecen como error.
 
 ## [0.3.0] - 2026-12-14
 
