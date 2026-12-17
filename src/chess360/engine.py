@@ -8,6 +8,11 @@ import chess
 import chess.engine
 
 
+# Evaluations are capped at +/-10 pawns; +/-7 pawns count as a decided position.
+MAX_EVAL_CP = 1000
+DECIDED_EVAL_CP = 700
+
+
 def _phase(ply: int) -> str:
     if ply <= 20:
         return "apertura"
@@ -16,10 +21,35 @@ def _phase(ply: int) -> str:
     return "final"
 
 
-def _loss_in_pawns(score_before: int, score_after: int) -> float | None:
-    if abs(score_before) >= 800 or abs(score_after) >= 800:
-        return None
+def _loss_in_pawns(score_before: int, score_after: int) -> float:
+    score_before = max(-MAX_EVAL_CP, min(MAX_EVAL_CP, score_before))
+    score_after = max(-MAX_EVAL_CP, min(MAX_EVAL_CP, score_after))
+    if (
+        score_before >= DECIDED_EVAL_CP
+        and score_after >= DECIDED_EVAL_CP
+    ) or (
+        score_before <= -DECIDED_EVAL_CP
+        and score_after <= -DECIDED_EVAL_CP
+    ):
+        return 0.0
     return max(0.0, (score_before - score_after) / 100.0)
+
+
+def _score_for_player(
+    score: chess.engine.PovScore,
+    player: chess.Color,
+) -> tuple[int, int | None]:
+    player_score = score.pov(player)
+    mate_in = player_score.mate() if player_score.is_mate() else None
+    if mate_in is not None:
+        centipawns = MAX_EVAL_CP if mate_in > 0 else -MAX_EVAL_CP
+        return centipawns, int(mate_in)
+
+    centipawns = player_score.score(mate_score=MAX_EVAL_CP)
+    if centipawns is None:
+        raise ValueError("Stockfish devolvió una evaluación sin centipeones ni mate")
+    centipawns = max(-MAX_EVAL_CP, min(MAX_EVAL_CP, centipawns))
+    return centipawns, None
 
 
 def find_stockfish(explicit_path: str | None = None) -> str | None:
@@ -57,21 +87,20 @@ def analyze_with_stockfish(
             if board.turn == player:
                 fen_before = board.fen()
                 before = engine.analyse(board, chess.engine.Limit(depth=depth))
-                score_before = before["score"].pov(player).score(mate_score=10000)
+                score_before, _ = _score_for_player(before["score"], player)
                 best_move = before["pv"][0] if before.get("pv") else None
                 best_move_san = board.san(best_move) if best_move else None
                 board.push(move)
                 after = engine.analyse(board, chess.engine.Limit(depth=depth))
-                score_after = after["score"].pov(player).score(mate_score=10000)
+                score_after, mate_after = _score_for_player(after["score"], player)
                 loss = _loss_in_pawns(score_before, score_after)
-                if loss is None:
-                    continue
                 losses.append(loss)
                 evaluations.append({
                     "ply": ply,
                     "fase": _phase(ply),
                     "perdida_peones": round(loss, 2),
                     "evaluacion_peones": round(float(score_after) / 100.0, 2),
+                    "mate_en": mate_after,
                     "fen": fen_before,
                     "mejor_jugada": (
                         {"uci": best_move.uci(), "san": best_move_san}
@@ -80,16 +109,16 @@ def analyze_with_stockfish(
                     ),
                 })
                 if previous_score is not None:
-                    swing = abs(float(score_after) - float(previous_score))
+                    swing = abs(score_after - previous_score)
                     if swing >= 300:
                         breakpoints.append({
                             "ply": ply,
                             "fase": _phase(ply),
-                            "cambio_centipeones": round(swing, 1),
+                            "cambio_centipeones": round(float(swing), 1),
                             "evaluacion_peones": round(float(score_after) / 100.0, 2),
                             "fen": board.fen(),
                         })
-                previous_score = float(score_after)
+                previous_score = score_after
             else:
                 board.push(move)
 

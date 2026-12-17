@@ -559,6 +559,12 @@ def test_engine_problem_uses_position_before_analyzed_move(monkeypatch):
         def pov(self, player):
             return self
 
+        def is_mate(self):
+            return False
+
+        def mate(self):
+            return None
+
         def score(self, mate_score):
             return self.value
 
@@ -612,12 +618,147 @@ def test_engine_problem_uses_position_before_analyzed_move(monkeypatch):
     }]
 
 
+class _FakeEngineScore:
+    def __init__(self, value=None, mate=None):
+        self.value = value
+        self.mate_distance = mate
+
+    def pov(self, player):
+        return self
+
+    def is_mate(self):
+        return self.mate_distance is not None
+
+    def mate(self):
+        return self.mate_distance
+
+    def score(self, mate_score):
+        if self.mate_distance is not None:
+            return mate_score if self.mate_distance > 0 else -mate_score
+        return self.value
+
+
+def _analyze_with_mocked_scores(monkeypatch, pgn, scores):
+    import io
+    from src.chess360 import engine as engine_module
+
+    class FakeEngine:
+        def __init__(self):
+            self.scores = iter(scores)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def analyse(self, board, limit):
+            return {
+                "score": next(self.scores),
+                "pv": [next(iter(board.legal_moves))],
+            }
+
+    monkeypatch.setattr(
+        engine_module.chess.engine.SimpleEngine,
+        "popen_uci",
+        lambda path: FakeEngine(),
+    )
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    return engine_module.analyze_with_stockfish(
+        game,
+        is_white=True,
+        stockfish_path="/fake/stockfish",
+        depth=1,
+    )
+
+
 def test_acpl_loss_uses_same_player_perspective():
     from src.chess360.engine import _loss_in_pawns
 
     assert _loss_in_pawns(40, 10) == 0.3
     assert _loss_in_pawns(40, 70) == 0.0
-    assert _loss_in_pawns(850, 700) is None
+    assert _loss_in_pawns(850, 700) == 0.0
+
+
+def test_large_advantage_wasted_is_a_blunder_and_breakpoint(monkeypatch):
+    scores = [
+        _FakeEngineScore(900), _FakeEngineScore(900),
+        _FakeEngineScore(900), _FakeEngineScore(0),
+    ]
+
+    result = _analyze_with_mocked_scores(
+        monkeypatch, "1. e4 e5 2. Nf3 Nc6 *", scores
+    )
+
+    assert result["posiciones_problema"][0]["tipo"] == "blunder"
+    assert result["posiciones_problema"][0]["evaluacion_peones"] == 0.0
+    assert result["puntos_quiebre"][0]["cambio_centipeones"] == 900.0
+
+
+def test_forced_mate_wasted_is_a_capped_blunder(monkeypatch):
+    scores = [
+        _FakeEngineScore(mate=2), _FakeEngineScore(mate=2),
+        _FakeEngineScore(mate=2), _FakeEngineScore(0),
+    ]
+
+    result = _analyze_with_mocked_scores(
+        monkeypatch, "1. e4 e5 2. Nf3 Nc6 *", scores
+    )
+
+    problem = result["posiciones_problema"][0]
+    assert problem["tipo"] == "blunder"
+    assert problem["perdida_peones"] == 10.0
+    assert problem["evaluacion_peones"] == 0.0
+    assert problem["mate_en"] is None
+
+
+def test_equal_position_falling_into_mate_is_a_capped_blunder(monkeypatch):
+    scores = [
+        _FakeEngineScore(0), _FakeEngineScore(0),
+        _FakeEngineScore(0), _FakeEngineScore(mate=-1),
+    ]
+
+    result = _analyze_with_mocked_scores(
+        monkeypatch, "1. e4 e5 2. Nf3 Nc6 *", scores
+    )
+
+    problem = result["posiciones_problema"][0]
+    assert problem["tipo"] == "blunder"
+    assert problem["perdida_peones"] == 10.0
+    assert problem["evaluacion_peones"] == -10.0
+    assert problem["mate_en"] == -1
+
+
+def test_maintained_forced_mate_has_no_acpl_loss(monkeypatch):
+    scores = [_FakeEngineScore(mate=2), _FakeEngineScore(mate=2)] * 5
+    scores.extend([_FakeEngineScore(mate=2), _FakeEngineScore(mate=3)])
+
+    result = _analyze_with_mocked_scores(
+        monkeypatch,
+        "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 "
+        "5. O-O Be7 6. Re1 b5 *",
+        scores,
+    )
+
+    assert result["acpl"] == 0.0
+    assert result["posiciones_problema"] == []
+    assert result["evaluacion_salida_apertura"]["mate_en"] == 3
+    assert result["evaluacion_salida_apertura"]["evaluacion_peones"] == 10.0
+
+
+def test_lost_position_recovered_has_no_loss_but_is_a_breakpoint(monkeypatch):
+    scores = [
+        _FakeEngineScore(-900), _FakeEngineScore(-900),
+        _FakeEngineScore(-900), _FakeEngineScore(50),
+    ]
+
+    result = _analyze_with_mocked_scores(
+        monkeypatch, "1. e4 e5 2. Nf3 Nc6 *", scores
+    )
+
+    assert result["acpl"] == 0.0
+    assert result["posiciones_problema"] == []
+    assert result["puntos_quiebre"][0]["cambio_centipeones"] == 950.0
 
 
 def test_dashboard_is_generated_without_display(tmp_path):
