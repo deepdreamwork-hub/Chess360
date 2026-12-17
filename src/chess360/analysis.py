@@ -17,8 +17,13 @@ from .pgn_loader import iter_games
 from .metrics import (
     add_percentages,
     analyze_heuristic_patterns,
+    calculate_tilt as _calculate_tilt,
+    chronological_games as _chronological_games,
+    endgame_conversion,
+    endgame_result_rates,
     endgame_entry,
     game_quality,
+    moving_effectiveness,
 )
 from .openings import name_from_eco, repertoire_deviation
 from .history import game_fingerprint, snapshot
@@ -46,88 +51,6 @@ def effectiveness(wins: int, losses: int, draws: int) -> float:
 
 def _game_local_date(game: dict[str, Any]) -> str | None:
     return game.get("fecha_local") or game.get("fecha_argentina")
-
-
-def _game_datetime(game: dict[str, Any]) -> datetime | None:
-    value = game.get("date_value")
-    if isinstance(value, datetime):
-        return value
-    raw_date = game.get("fecha_local")
-    if not raw_date:
-        return None
-    try:
-        return datetime.fromisoformat(raw_date)
-    except (TypeError, ValueError):
-        return None
-
-
-def _chronological_games(
-    games: Iterable[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    indexed = [
-        (_game_datetime(game), index, game)
-        for index, game in enumerate(games)
-    ]
-    indexed.sort(
-        key=lambda item: (
-            item[0] is None,
-            item[0] or datetime.max,
-            item[1],
-        )
-    )
-    return [game for _, _, game in indexed]
-
-
-def _calculate_tilt(
-    games: Iterable[dict[str, Any]],
-    window_minutes: int,
-    streak_threshold: int,
-) -> dict[str, Any]:
-    tilt_games = tilt_wins = tilt_losses = tilt_draws = 0
-    previous_loss_at: datetime | None = None
-    consecutive_losses = 0
-    processing_undated = False
-
-    for game in _chronological_games(games):
-        date_value = _game_datetime(game)
-        if date_value is None and not processing_undated:
-            previous_loss_at = None
-            consecutive_losses = 0
-            processing_undated = True
-
-        outcome = game["resultado"]
-        in_tilt_window = False
-        if previous_loss_at is not None and date_value is not None:
-            elapsed = (date_value - previous_loss_at).total_seconds()
-            in_tilt_window = 0 <= elapsed <= window_minutes * 60
-        if in_tilt_window or consecutive_losses >= streak_threshold:
-            tilt_games += 1
-            tilt_wins += outcome == "victoria"
-            tilt_losses += outcome == "derrota"
-            tilt_draws += outcome == "tabla"
-        if outcome == "derrota":
-            previous_loss_at = date_value
-            consecutive_losses += 1
-        elif date_value is not None and previous_loss_at is not None:
-            elapsed = (date_value - previous_loss_at).total_seconds()
-            if elapsed > window_minutes * 60:
-                previous_loss_at = None
-            consecutive_losses = 0
-        else:
-            consecutive_losses = 0
-
-    report = {
-        "partidas": tilt_games,
-        "victorias": tilt_wins,
-        "derrotas": tilt_losses,
-        "tablas": tilt_draws,
-    }
-    report.update({
-        "victorias_pct": round(tilt_wins / tilt_games * 100, 2) if tilt_games else 0.0,
-        "derrotas_pct": round(tilt_losses / tilt_games * 100, 2) if tilt_games else 0.0,
-        "tablas_pct": round(tilt_draws / tilt_games * 100, 2) if tilt_games else 0.0,
-    })
-    return report
 
 
 def _parse_elo(value: Any) -> float | None:
@@ -242,6 +165,36 @@ def filter_report(
         })
     opening_report.sort(key=lambda item: item["partidas"], reverse=True)
 
+    endgame_counts: dict[str, dict[str, int]] = {}
+    outcome_fields = {
+        "victoria": "victorias",
+        "derrota": "derrotas",
+        "tabla": "tablas",
+    }
+    for game in filtered:
+        category = (game.get("entrada_final") or {}).get(
+            "categoria", "sin_final_detectado"
+        )
+        counts = endgame_counts.setdefault(
+            category,
+            {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0},
+        )
+        counts["partidas"] += 1
+        outcome_field = outcome_fields.get(game.get("resultado"))
+        if outcome_field:
+            counts[outcome_field] += 1
+    endgame_report = []
+    for category, counts in endgame_counts.items():
+        percentages = add_percentages({category: counts})[category]
+        endgame_report.append({
+            "categoria": category,
+            **percentages,
+            **endgame_result_rates(
+                counts["victorias"], counts["derrotas"], counts["tablas"]
+            ),
+        })
+    endgame_report.sort(key=lambda item: item["partidas"], reverse=True)
+
     heatmap: dict[str, dict[str, dict[str, int]]] = {}
     for game in filtered:
         raw_date = _game_local_date(game)
@@ -315,6 +268,7 @@ def filter_report(
         rhythms.get(preferred_rhythm, {}).get("partidas", 0) / total * 100
         if total else 0
     )
+    final_conversion, finals_detected = endgame_conversion(filtered)
     filtered_report = dict(report)
     filtered_report.update({
         "partidas_totales": total,
@@ -327,6 +281,7 @@ def filter_report(
         "por_ritmo": rhythms,
         "elo_por_ritmo": elo_by_rhythm,
         "rendimiento_opening": opening_report,
+        "finales": endgame_report,
         "repertorio": repertoire,
         "mapa_calor": heatmap,
         "tilt": tilt,
@@ -337,17 +292,15 @@ def filter_report(
             for item in game.get("motor", {}).get("puntos_quiebre", [])
         ],
         "perfil_estilo": {
-            "agresividad_tactica": round(
-                min(100.0, (captures + checks) / total * 10), 1
-            ) if total else 0,
             "capturas_por_partida": round(captures / total, 2) if total else 0,
             "jaques_por_partida": round(checks / total, 2) if total else 0,
             "solidez_enroque_pct": round(castled / total * 100, 2) if total else 0,
             "ritmo_preferido": preferred_rhythm,
-            "conversion_final_pct": round(wins / total * 100, 2) if total else 0,
+            "preferencia_ritmo_pct": round(preferred_share, 2),
+            "conversion_final_pct": final_conversion,
+            "finales_detectados": finals_detected,
             "efectividad_pct": round((wins + 0.5 * draws) / total * 100, 2)
             if total else 0,
-            "preferencia_ritmo_pct": round(preferred_share, 2),
         },
         "partidas": filtered,
     })
@@ -476,35 +429,6 @@ def local_date(
     except ValueError as exc:
         incidents.append(f"Fecha/hora invalida ('{date_text} {hour_text}'): {exc}")
         return None, "Sin hora"
-
-
-def moving_effectiveness(results: Iterable[str], window: int = 10) -> dict[str, Any]:
-    points: list[float] = []
-    moving: list[float] = []
-    streak = 0
-    max_wins = 0
-    max_losses = 0
-    for index, result in enumerate(results):
-        if result == "victoria":
-            streak = streak + 1 if streak > 0 else 1
-            max_wins = max(max_wins, streak)
-            points.append(1.0)
-        elif result == "derrota":
-            streak = streak - 1 if streak < 0 else -1
-            max_losses = max(max_losses, abs(streak))
-            points.append(0.0)
-        else:
-            streak = 0
-            points.append(0.5)
-        start = max(0, index - max(1, window) + 1)
-        chunk = points[start:index + 1]
-        moving.append(float(sum(chunk) / len(chunk) * 100))
-    return {
-        "racha_actual": streak,
-        "racha_max_victorias": max_wins,
-        "racha_max_derrotas": max_losses,
-        "efectividad_movil": moving,
-    }
 
 
 def _opening_deviation_fen(
@@ -1033,11 +957,9 @@ def analyze_pgn(
     endgame_report = []
     for category, counts in endgame_results.items():
         row = add_percentages({category: counts})[category]
-        row["conversion_pct"] = row["victorias_pct"]
-        row["salvacion_pct"] = round(
-            counts["tablas"] / (counts["derrotas"] + counts["tablas"]) * 100,
-            2,
-        ) if counts["derrotas"] + counts["tablas"] else 0.0
+        row.update(endgame_result_rates(
+            counts["victorias"], counts["derrotas"], counts["tablas"]
+        ))
         endgame_report.append({"categoria": category, **row})
     endgame_report.sort(key=lambda item: item["partidas"], reverse=True)
 
@@ -1097,22 +1019,17 @@ def analyze_pgn(
         rhythms,
         key=lambda name: rhythms[name]["partidas"],
     ) if rhythms else "sin_tiempo"
-    final_wins = next(
-        (item["victorias"] for item in endgame_report if item["categoria"] != "sin_final_detectado"),
-        0,
-    )
+    final_conversion, finals_detected = endgame_conversion(games)
     style_profile = {
-        "agresividad_tactica": round(
-            min(100.0, (captures + checks) / total * 10), 1
-        ),
         "capturas_por_partida": round(captures / total, 2),
         "jaques_por_partida": round(checks / total, 2),
         "solidez_enroque_pct": round(castled / total * 100, 2),
         "ritmo_preferido": preferred_rhythm,
-        "conversion_final_pct": round(
-            final_wins / max(1, sum(item["partidas"] for item in endgame_report)) * 100,
-            2,
-        ),
+        "preferencia_ritmo_pct": round(
+            rhythms[preferred_rhythm]["partidas"] / total * 100, 2
+        ) if total else 0.0,
+        "conversion_final_pct": final_conversion,
+        "finales_detectados": finals_detected,
         "efectividad_pct": effectiveness(wins, losses, draws),
     }
 

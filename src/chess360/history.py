@@ -8,7 +8,34 @@ from hashlib import sha256
 from math import isfinite
 from typing import Any
 
-from .metrics import add_percentages
+from .metrics import (
+    add_percentages,
+    calculate_tilt,
+    chronological_games,
+    endgame_conversion,
+    endgame_result_rates,
+    moving_effectiveness,
+)
+from .openings import repertoire_deviation
+from .study import recommend_study
+
+
+DAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+FRANJAS = [
+    "Madrugada (00-05h)",
+    "Mañana (06-11h)",
+    "Tarde (12-17h)",
+    "Noche (18-23h)",
+    "Sin hora",
+]
+RITMOS = [
+    "bala", "blitz", "rapida", "clasica", "correspondencia", "sin_tiempo",
+]
+OUTCOME_FIELDS = {
+    "victoria": "victorias",
+    "derrota": "derrotas",
+    "tabla": "tablas",
+}
 
 
 def _valid_elo(value: Any) -> float | None:
@@ -205,63 +232,149 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     """Combina informes, elimina huellas duplicadas y recalcula agregados."""
     deduplicated = deduplicate_reports(reports)
     games = deduplicated["partidas"]
-    if not games:
-        return {
-            "partidas_totales": 0,
-            "partidas": [],
-            "duplicadas_omitidas": deduplicated["duplicadas_omitidas"],
-        }
-
-    outcomes = Counter()
+    source_report = reports[0] if reports else {}
+    outcomes: Counter[str] = Counter()
     colors: dict[str, Counter] = {
         "Blancas": Counter(),
         "Negras": Counter(),
     }
-    rhythms: dict[str, Counter] = {}
+    rhythms: dict[str, Counter] = {rhythm: Counter() for rhythm in RITMOS}
     eco: dict[str, Counter] = {}
     openings: dict[str, Counter] = {}
     finals: dict[str, Counter] = {}
     elo_history = []
-    problems = []
+    elo_by_rhythm: dict[str, list[dict[str, Any]]] = {}
+    heatmap: dict[str, dict[str, dict[str, int]]] = {}
+    day_counts = {
+        day: {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0}
+        for day in DAYS + ["Sin fecha"]
+    }
+    period_counts = {
+        period: {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0}
+        for period in FRANJAS
+    }
+    repertoire_data: dict[str, dict[str, Any]] = {}
+    problems: list[dict[str, Any]] = []
+    breakpoints: list[dict[str, Any]] = []
+    captures = checks = promotions = castled = 0
+    time_by_rhythm: dict[str, dict[str, list[float]]] = {}
+
+    def record_result(bucket: dict[str, int], outcome: str | None) -> None:
+        bucket["partidas"] += 1
+        outcome_field = OUTCOME_FIELDS.get(outcome or "")
+        if outcome_field:
+            bucket[outcome_field] += 1
+
     for game in games:
-        outcome = game["resultado"]
-        outcomes[outcome] += 1
-        colors[game["color"]][outcome] += 1
-        rhythm = game.get("ritmo", "sin_tiempo")
-        rhythms.setdefault(rhythm, Counter())[outcome] += 1
+        outcome = game.get("resultado")
+        if outcome in OUTCOME_FIELDS:
+            outcomes[outcome] += 1
+        color = game.get("color")
+        if color in colors and outcome in OUTCOME_FIELDS:
+            colors[color][outcome] += 1
+        rhythm = game.get("ritmo") or "sin_tiempo"
+        rhythms.setdefault(rhythm, Counter())[outcome or "sin_resultado"] += 1
         eco_code = game.get("eco")
         if eco_code:
-            eco.setdefault(eco_code, Counter())[outcome] += 1
+            eco.setdefault(eco_code, Counter())[outcome or "sin_resultado"] += 1
         opening = game.get("opening") or game.get("apertura") or "Sin clasificar"
-        openings.setdefault(opening, Counter())[outcome] += 1
-        category = game.get("entrada_final", {}).get(
+        openings.setdefault(opening, Counter())[outcome or "sin_resultado"] += 1
+        category = (game.get("entrada_final") or {}).get(
             "categoria", "sin_final_detectado"
         )
-        finals.setdefault(category, Counter())[outcome] += 1
+        finals.setdefault(category, Counter())[outcome or "sin_resultado"] += 1
+
         game_date = game.get("fecha_local") or game.get("fecha_argentina")
-        elo = _valid_elo(game.get("elo_jugador"))
-        if game_date and elo is not None:
+        date_value = None
+        if game_date:
             try:
-                datetime.fromisoformat(game_date)
+                date_value = datetime.fromisoformat(game_date)
             except (TypeError, ValueError):
                 pass
-            else:
-                elo_history.append({
-                    "fecha": game_date,
-                    "elo": elo,
-                    "resultado": outcome,
-                    "ritmo": rhythm,
-                })
-        problems.extend(game.get("posiciones_problema", []))
+        period = game.get("franja_horaria") or "Sin hora"
+        day = (
+            DAYS[date_value.weekday()]
+            if date_value is not None and period != "Sin hora"
+            else "Sin fecha"
+        )
+        record_result(day_counts.setdefault(
+            day, {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0}
+        ), outcome)
+        record_result(period_counts.setdefault(
+            period,
+            {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0},
+        ), outcome)
+        heat_bucket = heatmap.setdefault(day, {}).setdefault(
+            period,
+            {"partidas": 0, "victorias": 0, "derrotas": 0, "tablas": 0},
+        )
+        record_result(heat_bucket, outcome)
+
+        elo = _valid_elo(game.get("elo_jugador"))
+        if date_value is not None and elo is not None:
+            elo_history.append({
+                "fecha": game_date,
+                "elo": elo,
+                "resultado": outcome,
+                "ritmo": rhythm,
+            })
+            elo_by_rhythm.setdefault(rhythm, []).append({
+                "fecha": game_date,
+                "elo": elo,
+                "resultado": outcome,
+            })
+
+        opening_data = repertoire_data.setdefault(
+            opening,
+            {"partidas": 0, "desviaciones": Counter(), "ultima_teorica": Counter()},
+        )
+        opening_data["partidas"] += 1
+        deviation = repertoire_deviation(
+            game.get("eco") or "",
+            game.get("movimientos_san") or [],
+        )
+        if deviation["desviacion"]:
+            opening_data["desviaciones"][deviation["desviacion"]] += 1
+        if deviation["ultima_jugada_teorica"]:
+            opening_data["ultima_teorica"][
+                deviation["ultima_jugada_teorica"]
+            ] += 1
+
+        problems.extend(game.get("posiciones_problema") or [])
+        motor = game.get("motor") or {}
+        breakpoints.extend(motor.get("puntos_quiebre") or [])
+        for field in ("capturas", "jaques", "coronaciones"):
+            value = game.get(field, 0)
+            if isinstance(value, (int, float)):
+                if field == "capturas":
+                    captures += value
+                elif field == "jaques":
+                    checks += value
+                else:
+                    promotions += value
+        castled += bool(
+            ((game.get("patrones") or {}).get("enroque") or {}).get("ply")
+        )
+        for phase, details in (
+            (game.get("patrones") or {}).get("tiempo_por_fase", {}) or {}
+        ).items():
+            average = details.get("promedio_seg")
+            if average is not None:
+                time_by_rhythm.setdefault(rhythm, {}).setdefault(
+                    phase, []
+                ).append(average)
 
     def category_rows(source: dict[str, Counter]) -> dict[str, dict[str, Any]]:
         rows = {}
         for name, counts in source.items():
+            wins = counts["victoria"]
+            losses = counts["derrota"]
+            draws = counts["tabla"]
             rows[name] = {
-                "partidas": sum(counts.values()),
-                "victorias": counts["victoria"],
-                "derrotas": counts["derrota"],
-                "tablas": counts["tabla"],
+                "partidas": wins + losses + draws,
+                "victorias": wins,
+                "derrotas": losses,
+                "tablas": draws,
             }
         return add_percentages(rows)
 
@@ -275,30 +388,145 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     opening_rows.sort(key=lambda item: item["partidas"], reverse=True)
     final_rows = []
     for category, counts in category_rows(finals).items():
-        final_rows.append({"categoria": category, **counts})
+        final_rows.append({
+            "categoria": category,
+            **counts,
+            **endgame_result_rates(
+                counts["victorias"], counts["derrotas"], counts["tablas"]
+            ),
+        })
     final_rows.sort(key=lambda item: item["partidas"], reverse=True)
+
+    repertoire = [
+        {
+            "nombre": name,
+            "partidas": data["partidas"],
+            "desviaciones": [
+                {"jugada": move, "partidas": count}
+                for move, count in data["desviaciones"].most_common(10)
+            ],
+            "ultimas_jugadas_teoricas": [
+                {"jugada": move, "partidas": count}
+                for move, count in data["ultima_teorica"].most_common(10)
+            ],
+        }
+        for name, data in repertoire_data.items()
+    ]
+    repertoire.sort(key=lambda item: item["partidas"], reverse=True)
+
+    elo_by_rhythm_report = {}
+    for rhythm, history in elo_by_rhythm.items():
+        history.sort(key=lambda item: item["fecha"])
+        ratings = [item["elo"] for item in history]
+        elo_by_rhythm_report[rhythm] = {
+            "partidas": len(history),
+            "elo_inicial": ratings[0] if ratings else None,
+            "elo_final": ratings[-1] if ratings else None,
+            "variacion": ratings[-1] - ratings[0] if len(ratings) >= 2 else 0,
+            "historial": history,
+        }
+
+    time_by_rhythm_report = {
+        rhythm: {
+            phase: {
+                "promedio_seg": round(sum(values) / len(values), 2),
+                "movimientos": len(values),
+            }
+            for phase, values in phases.items()
+        }
+        for rhythm, phases in time_by_rhythm.items()
+    }
 
     wins = outcomes["victoria"]
     losses = outcomes["derrota"]
     draws = outcomes["tabla"]
-    total = wins + losses + draws
+    total = len(games)
+    preferred_rhythm = max(
+        rhythms,
+        key=lambda name: rhythms[name]["victoria"] + rhythms[name]["derrota"]
+        + rhythms[name]["tabla"],
+        default="sin_tiempo",
+    )
+    preferred_share = (
+        (rhythms[preferred_rhythm]["victoria"]
+         + rhythms[preferred_rhythm]["derrota"]
+         + rhythms[preferred_rhythm]["tabla"]) / total * 100
+        if total else 0.0
+    )
+    final_conversion, finals_detected = endgame_conversion(games)
+    criteria = source_report.get("criterio_tilt") or {}
+    tilt_window = criteria.get("ventana_minutos", 3)
+    tilt_streak = criteria.get("racha_derrotas", 2)
+    streak = moving_effectiveness(
+        (game.get("resultado") for game in chronological_games(games)),
+    )
+    incidents = [
+        incident
+        for report in reports
+        for incident in report.get("incidencias", []) or []
+    ]
+    profile_style = {
+        "capturas_por_partida": round(captures / total, 2) if total else 0.0,
+        "jaques_por_partida": round(checks / total, 2) if total else 0.0,
+        "solidez_enroque_pct": round(castled / total * 100, 2) if total else 0.0,
+        "ritmo_preferido": preferred_rhythm,
+        "preferencia_ritmo_pct": round(preferred_share, 2),
+        "conversion_final_pct": final_conversion,
+        "finales_detectados": finals_detected,
+        "efectividad_pct": round(
+            (wins + 0.5 * draws) / total * 100, 2
+        ) if total else 0.0,
+    }
     merged = {
-        "usuario": reports[0].get("usuario", "Jugador"),
-        "zona_horaria": reports[0].get("zona_horaria", "UTC"),
+        "usuario": source_report.get("usuario", "Jugador"),
+        "zona_horaria": source_report.get("zona_horaria", "UTC"),
         "plataforma_principal": "multi_fuente",
         "partidas_totales": total,
         "victorias": wins,
         "derrotas": losses,
         "tablas": draws,
+        "victorias_pct": round(wins / total * 100, 2) if total else 0.0,
         "efectividad_pct": round((wins + 0.5 * draws) / total * 100, 2)
-        if total else 0,
+        if total else 0.0,
         "por_color": category_rows(colors),
         "por_ritmo": category_rows(rhythms),
         "evolucion_elo": sorted(elo_history, key=lambda item: item["fecha"]),
         "rendimiento_eco": eco_rows,
         "rendimiento_opening": opening_rows,
         "finales": final_rows,
+        "repertorio": repertoire,
+        "mapa_calor": heatmap,
+        "por_dia": day_counts,
+        "por_franja": period_counts,
+        "elo_por_ritmo": elo_by_rhythm_report,
+        "tilt": calculate_tilt(games, tilt_window, tilt_streak),
+        "criterio_tilt": {
+            "ventana_minutos": tilt_window,
+            "racha_derrotas": tilt_streak,
+        },
+        "puntos_quiebre_motor": breakpoints,
         "posiciones_problema": problems,
+        "perfil_estilo": profile_style,
+        "efectividad_blancas_pct": round(
+            (colors["Blancas"]["victoria"] + 0.5 * colors["Blancas"]["tabla"])
+            / max(1, sum(colors["Blancas"].values())) * 100, 2
+        ),
+        "efectividad_negras_pct": round(
+            (colors["Negras"]["victoria"] + 0.5 * colors["Negras"]["tabla"])
+            / max(1, sum(colors["Negras"].values())) * 100, 2
+        ),
+        "tiempo_por_ritmo": time_by_rhythm_report,
+        "tacticas": {
+            "capturas": captures,
+            "jaques": checks,
+            "coronaciones": promotions,
+            "capturas_por_partida": captures / total if total else 0.0,
+            "jaques_por_partida": checks / total if total else 0.0,
+            "coronaciones_por_partida": promotions / total if total else 0.0,
+        },
+        "incidencias": incidents,
+        "plan_estudio": recommend_study({"posiciones_problema": problems}),
+        **streak,
         "duplicadas_omitidas": deduplicated["duplicadas_omitidas"],
         "fuentes": [
             report.get("plataforma_principal")

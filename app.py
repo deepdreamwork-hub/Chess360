@@ -812,44 +812,59 @@ def _render_problem_positions(report: dict[str, Any]) -> None:
 
 
 def _render_style(report: dict[str, Any]) -> None:
-    style = report.get("perfil_estilo", {})
+    style = report.get("perfil_estilo") or {}
     if not style:
         st.info("No hay perfil de estilo disponible.")
         return
+
+    def metric_value(name: str) -> float:
+        value = style.get(name, 0)
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    total_games = report.get("partidas_totales", 0) or 0
+    detected_endgames = style.get("finales_detectados", 0) or 0
     preferred = style.get("ritmo_preferido", "sin_tiempo")
-    preferred_share = report.get("por_ritmo", {}).get(preferred, {}).get("partidas", 0)
-    preferred_share = (
-        preferred_share / report["partidas_totales"] * 100
-        if report["partidas_totales"] else 0
-    )
-    categories = [
-        "Agresividad",
-        "Solidez",
-        "Conversión final",
-        "Efectividad",
-        "Ritmo preferido",
-    ]
     values = [
-        style.get("agresividad_tactica", 0),
-        style.get("solidez_enroque_pct", 0),
-        style.get("conversion_final_pct", 0),
-        style.get("efectividad_pct", 0),
-        preferred_share,
+        ("Enroque / todas las partidas", metric_value("solidez_enroque_pct")),
+        ("Conversión / finales detectados", metric_value("conversion_final_pct")),
+        ("Efectividad / todas las partidas", metric_value("efectividad_pct")),
+        ("Ritmo preferido / todas las partidas",
+         metric_value("preferencia_ritmo_pct")),
     ]
-    fig = go.Figure(go.Scatterpolar(
-        r=values + values[:1],
-        theta=categories + categories[:1],
-        fill="toself",
-        name="Perfil Chess360",
+    fig = go.Figure(go.Bar(
+        x=[value for _, value in values],
+        y=[label for label, _ in values],
+        orientation="h",
+        text=[f"{value:.1f}%" for _, value in values],
+        textposition="auto",
+        name="Porcentaje",
     ))
     fig.update_layout(
-        polar={"radialaxis": {"visible": True, "range": [0, 100]}},
         title="Espejo de estilo",
+        xaxis={"title": "Porcentaje", "range": [0, 100]},
+        yaxis={"title": ""},
     )
     st.plotly_chart(_style_chart(fig), use_container_width=True)
-    st.metric("Ritmo preferido", preferred)
-    st.metric("Capturas por partida", style.get("capturas_por_partida", 0))
-    st.metric("Jaques por partida", style.get("jaques_por_partida", 0))
+    columns = st.columns(3)
+    columns[0].metric(
+        "Ritmo preferido",
+        f"{preferred} · {metric_value('preferencia_ritmo_pct'):.1f}%",
+    )
+    columns[1].metric(
+        "Capturas por partida",
+        f"{metric_value('capturas_por_partida'):.2f}",
+    )
+    columns[2].metric(
+        "Jaques por partida",
+        f"{metric_value('jaques_por_partida'):.2f}",
+    )
+    st.caption(
+        f"Las tasas generales usan todas las partidas analizadas (n={total_games}); "
+        f"conversión final usa solo partidas con final detectado "
+        f"(n={detected_endgames}). Capturas y jaques por partida se dividen "
+        "por el total de partidas y son datos descriptivos: por sí solos no "
+        "miden habilidad táctica ni definen un estilo."
+    )
 
 
 def _render_comparison(previous: dict[str, Any], current: dict[str, Any]) -> None:

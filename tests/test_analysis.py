@@ -69,6 +69,55 @@ def _write_tilt_games(tmp_path, games, name):
     return pgn
 
 
+def _write_final_conversion_games(tmp_path):
+    pgn_path = tmp_path / "final-conversion.pgn"
+    records = []
+    scenarios = [
+        ("torres", "1-0", ["Ra2", "Rh7"]),
+        ("peones", "0-1", ["d3", "d6"]),
+        ("sin_final", "1-0", ["e4", "e5"]),
+    ]
+    for index, (category, result, moves) in enumerate(scenarios, start=1):
+        game = chess.pgn.Game()
+        if category == "torres":
+            board = chess.Board(None)
+            for square, piece in (
+                (chess.E1, chess.Piece(chess.KING, chess.WHITE)),
+                (chess.E8, chess.Piece(chess.KING, chess.BLACK)),
+                (chess.A1, chess.Piece(chess.ROOK, chess.WHITE)),
+                (chess.H8, chess.Piece(chess.ROOK, chess.BLACK)),
+            ):
+                board.set_piece_at(square, piece)
+            game.setup(board)
+        elif category == "peones":
+            board = chess.Board(None)
+            for square, piece in (
+                (chess.E1, chess.Piece(chess.KING, chess.WHITE)),
+                (chess.E8, chess.Piece(chess.KING, chess.BLACK)),
+                (chess.D2, chess.Piece(chess.PAWN, chess.WHITE)),
+                (chess.D7, chess.Piece(chess.PAWN, chess.BLACK)),
+            ):
+                board.set_piece_at(square, piece)
+            game.setup(board)
+        game.headers.update({
+            "White": "Alice",
+            "Black": "Bob",
+            "Result": result,
+            "TimeControl": "300+0",
+            "Date": f"2026.01.0{index}",
+            "UTCDate": f"2026.01.0{index}",
+        })
+        board = game.board()
+        node = game
+        for san in moves:
+            move = board.parse_san(san)
+            node = node.add_variation(move)
+            board.push(move)
+        records.append(game.accept(chess.pgn.StringExporter()))
+    pgn_path.write_text("\n\n".join(records), encoding="utf-8")
+    return pgn_path
+
+
 def test_tilt_and_current_streak_are_independent_of_pgn_order(tmp_path):
     games = [
         ("2026.12.10", "12:00:00", "0-1"),
@@ -1023,6 +1072,86 @@ def test_merge_reports_deduplicates_games():
     assert merged["por_color"]["Blancas"]["victorias_pct"] == 100.0
 
 
+def test_final_conversion_uses_only_all_detected_endgames(tmp_path):
+    from src.chess360.analysis import filter_report
+
+    report = analyze_pgn(_write_final_conversion_games(tmp_path), "Alice")
+    filtered = filter_report(report, None, None, "Todos", "Todos")
+
+    assert {
+        item["categoria"]: item["partidas"]
+        for item in report["finales"]
+    } == {
+        "torres": 1,
+        "peones": 1,
+        "sin_final_detectado": 1,
+    }
+    assert report["perfil_estilo"]["conversion_final_pct"] == 50.0
+    assert report["perfil_estilo"]["finales_detectados"] == 2
+    assert filtered["perfil_estilo"]["conversion_final_pct"] == 50.0
+    assert filtered["perfil_estilo"]["finales_detectados"] == 2
+
+    no_endgames = analyze_pgn(
+        _write_tilt_games(
+            tmp_path, [("2026.12.12", "14:00:00", "1-0")], "no-endgames.pgn",
+        ),
+        "Alice",
+    )
+    assert no_endgames["perfil_estilo"]["conversion_final_pct"] == 0.0
+    assert no_endgames["perfil_estilo"]["finales_detectados"] == 0
+
+
+def test_style_profile_omits_unvalidated_tactical_aggression(tmp_path):
+    report = analyze_pgn(_write_final_conversion_games(tmp_path), "Alice")
+
+    assert "agresividad_tactica" not in report["perfil_estilo"]
+    assert "finales_detectados" in report["perfil_estilo"]
+
+
+def test_merged_analysis_reports_include_analytics_and_export(tmp_path):
+    from src.chess360.export import (
+        export_endgames_csv,
+        export_repertoire_csv,
+        export_study_plan_csv,
+        export_summary_csv,
+    )
+    from src.chess360.history import merge_reports
+
+    first = analyze_pgn(
+        _write_tilt_games(
+            tmp_path, [("2026.12.10", "12:00:00", "1-0")], "merge-first.pgn",
+        ),
+        "Alice",
+        timezone_name="UTC",
+    )
+    second = analyze_pgn(
+        _write_tilt_games(
+            tmp_path, [("2026.12.11", "13:00:00", "0-1")], "merge-second.pgn",
+        ),
+        "Alice",
+        timezone_name="UTC",
+    )
+
+    merged = merge_reports([first, second])
+
+    for key in (
+        "finales", "repertorio", "mapa_calor", "por_dia", "por_franja",
+        "elo_por_ritmo", "tilt", "criterio_tilt", "puntos_quiebre_motor",
+        "perfil_estilo", "plan_estudio", "efectividad_blancas_pct",
+        "efectividad_negras_pct", "racha_actual", "racha_max_victorias",
+        "racha_max_derrotas", "efectividad_movil", "incidencias",
+    ):
+        assert key in merged
+    assert all(
+        "conversion_pct" in item and "salvacion_pct" in item
+        for item in merged["finales"]
+    )
+    assert export_endgames_csv(merged, tmp_path / "finales.csv").is_file()
+    assert export_repertoire_csv(merged, tmp_path / "repertorio.csv").is_file()
+    assert export_study_plan_csv(merged, tmp_path / "estudio.csv").is_file()
+    assert export_summary_csv(merged, tmp_path / "resumen.csv").is_file()
+
+
 def test_missing_and_partial_elo_are_excluded_from_rating_reports(tmp_path):
     from src.chess360.analysis import filter_report
     from src.chess360.history import merge_reports
@@ -1200,9 +1329,11 @@ def test_streamlit_app_renders():
     assert any("Chess360" in item.value for item in app.markdown)
 
 
-def test_streamlit_report_sections_render(tmp_path):
+def test_streamlit_report_sections_render(tmp_path, monkeypatch):
+    from contextlib import nullcontext
     from streamlit.testing.v1 import AppTest
     from pathlib import Path
+    import app as app_module
 
     pgn = tmp_path / "report.pgn"
     pgn.write_text(
@@ -1219,9 +1350,18 @@ def test_streamlit_report_sections_render(tmp_path):
     )
     app.session_state["chess360_report"] = report
     app.session_state["chess360_source"] = "Prueba"
+    original_expander = app_module.st.expander
+
+    def expand_style(label, *args, **kwargs):
+        if label == "Espejo de estilo":
+            return nullcontext()
+        return original_expander(label, *args, **kwargs)
+
+    monkeypatch.setattr(app_module.st, "expander", expand_style)
     app.run()
 
     assert not app.exception
+    assert any("Capturas y jaques por partida" in item.value for item in app.caption)
     rendered_tab_labels = [tab.label for tab in app.tabs]
     assert rendered_tab_labels[:4] == [
         "Resumen", "Progreso", "Aperturas", "Estudio",

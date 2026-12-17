@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime
-from typing import Iterable
+from typing import Any, Iterable
 
 import chess
 
@@ -20,6 +20,145 @@ def add_percentages(rows: dict[str, dict[str, int]]) -> dict[str, dict[str, floa
             "tablas_pct": round(counts["tablas"] / total * 100, 2) if total else 0.0,
         }
     return result
+
+
+def endgame_conversion(games: Iterable[dict[str, Any]]) -> tuple[float, int]:
+    """Calcula victorias entre partidas con final detectado y devuelve su muestra n."""
+    detected = [
+        game for game in games
+        if (
+            (game.get("entrada_final") or {}).get("categoria")
+            or "sin_final_detectado"
+        ) != "sin_final_detectado"
+    ]
+    sample_size = len(detected)
+    wins = sum(game.get("resultado") == "victoria" for game in detected)
+    conversion = round(wins / sample_size * 100, 2) if sample_size else 0.0
+    return conversion, sample_size
+
+
+def endgame_result_rates(wins: int, losses: int, draws: int) -> dict[str, float]:
+    """Conversion es victoria/partidas y salvacion es tablas/(derrotas+tablas).
+
+    Son resultados de partida desde esa categoría de final, no una ventaja
+    verificada por motor.
+    """
+    total = wins + losses + draws
+    return {
+        "conversion_pct": round(wins / total * 100, 2) if total else 0.0,
+        "salvacion_pct": (
+            round(draws / (losses + draws) * 100, 2)
+            if losses + draws else 0.0
+        ),
+    }
+
+
+def game_datetime(game: dict[str, Any]) -> datetime | None:
+    value = game.get("date_value")
+    if isinstance(value, datetime):
+        return value
+    raw_date = game.get("fecha_local")
+    if not raw_date:
+        return None
+    try:
+        return datetime.fromisoformat(raw_date)
+    except (TypeError, ValueError):
+        return None
+
+
+def chronological_games(
+    games: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    indexed = [
+        (game_datetime(game), index, game)
+        for index, game in enumerate(games)
+    ]
+    indexed.sort(
+        key=lambda item: (
+            item[0] is None,
+            item[0] or datetime.max,
+            item[1],
+        )
+    )
+    return [game for _, _, game in indexed]
+
+
+def calculate_tilt(
+    games: Iterable[dict[str, Any]],
+    window_minutes: int,
+    streak_threshold: int,
+) -> dict[str, Any]:
+    tilt_games = tilt_wins = tilt_losses = tilt_draws = 0
+    previous_loss_at: datetime | None = None
+    consecutive_losses = 0
+    processing_undated = False
+
+    for game in chronological_games(games):
+        date_value = game_datetime(game)
+        if date_value is None and not processing_undated:
+            previous_loss_at = None
+            consecutive_losses = 0
+            processing_undated = True
+
+        outcome = game.get("resultado")
+        in_tilt_window = False
+        if previous_loss_at is not None and date_value is not None:
+            elapsed = (date_value - previous_loss_at).total_seconds()
+            in_tilt_window = 0 <= elapsed <= window_minutes * 60
+        if in_tilt_window or consecutive_losses >= streak_threshold:
+            tilt_games += 1
+            tilt_wins += outcome == "victoria"
+            tilt_losses += outcome == "derrota"
+            tilt_draws += outcome == "tabla"
+        if outcome == "derrota":
+            previous_loss_at = date_value
+            consecutive_losses += 1
+        elif date_value is not None and previous_loss_at is not None:
+            elapsed = (date_value - previous_loss_at).total_seconds()
+            if elapsed > window_minutes * 60:
+                previous_loss_at = None
+            consecutive_losses = 0
+        else:
+            consecutive_losses = 0
+
+    return {
+        "partidas": tilt_games,
+        "victorias": tilt_wins,
+        "derrotas": tilt_losses,
+        "tablas": tilt_draws,
+        "victorias_pct": round(tilt_wins / tilt_games * 100, 2) if tilt_games else 0.0,
+        "derrotas_pct": round(tilt_losses / tilt_games * 100, 2) if tilt_games else 0.0,
+        "tablas_pct": round(tilt_draws / tilt_games * 100, 2) if tilt_games else 0.0,
+    }
+
+
+def moving_effectiveness(results: Iterable[str], window: int = 10) -> dict[str, Any]:
+    points: list[float] = []
+    moving: list[float] = []
+    streak = 0
+    max_wins = 0
+    max_losses = 0
+    for index, result in enumerate(results):
+        if result == "victoria":
+            streak = streak + 1 if streak > 0 else 1
+            max_wins = max(max_wins, streak)
+            points.append(1.0)
+        elif result == "derrota":
+            streak = streak - 1 if streak < 0 else -1
+            max_losses = max(max_losses, abs(streak))
+            points.append(0.0)
+        else:
+            streak = 0
+            points.append(0.5)
+        start = max(0, index - max(1, window) + 1)
+        chunk = points[start:index + 1]
+        moving.append(float(sum(chunk) / len(chunk) * 100))
+    return {
+        "racha_actual": streak,
+        "racha_max_victorias": max_wins,
+        "racha_max_derrotas": max_losses,
+        "efectividad_movil": moving,
+    }
 
 
 def _material_counts(board: chess.Board) -> dict[str, int]:
