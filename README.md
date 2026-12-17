@@ -7,7 +7,8 @@ aperturas, tiempo, finales y errores en informes accionables.
 
 ## Qué ofrece
 
-- Resultados por color, ritmo y periodo.
+- Resultados por color, ritmo y periodo; los ritmos usan el tiempo base más 40
+  incrementos e incluyen la categoría clásica.
 - Evolución del Elo separada por modalidad.
 - Rendimiento por apertura y ECO.
 - Detección de finales reales y clasificación por material.
