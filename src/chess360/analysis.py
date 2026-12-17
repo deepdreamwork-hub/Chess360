@@ -48,6 +48,16 @@ def _game_local_date(game: dict[str, Any]) -> str | None:
     return game.get("fecha_local") or game.get("fecha_argentina")
 
 
+def _parse_elo(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        elo = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return elo if isfinite(elo) and elo > 0 else None
+
+
 def filter_report(
     report: dict[str, Any],
     start_date: date | None,
@@ -103,7 +113,11 @@ def filter_report(
     elo_by_rhythm: dict[str, dict[str, Any]] = {}
     for game in filtered:
         raw_date = _game_local_date(game)
-        if game.get("elo_jugador") is None or not raw_date:
+        if _parse_elo(game.get("elo_jugador")) is None or not raw_date:
+            continue
+        try:
+            datetime.fromisoformat(raw_date)
+        except (TypeError, ValueError):
             continue
         elo_by_rhythm.setdefault(game["ritmo"], {"historial": []})[
             "historial"
@@ -556,6 +570,7 @@ def analyze_pgn(
     games: list[dict[str, Any]] = []
     moves = []
     elo_diffs = []
+    elo_moves = []
     clocks_won = []
     clocks_lost = []
     clocks_consumed = []
@@ -634,15 +649,11 @@ def analyze_pgn(
                                (not is_white and result == "1-0"))
             else "tabla"
         )
-        try:
-            white_elo = float(game.headers.get("WhiteElo", 0) or 0)
-        except (ValueError, TypeError):
-            white_elo = 0.0
-        try:
-            black_elo = float(game.headers.get("BlackElo", 0) or 0)
-        except (ValueError, TypeError):
-            black_elo = 0.0
-        elo_diff = white_elo - black_elo if is_white else black_elo - white_elo
+        white_elo = _parse_elo(game.headers.get("WhiteElo"))
+        black_elo = _parse_elo(game.headers.get("BlackElo"))
+        elo_diff = (
+            white_elo - black_elo if is_white else black_elo - white_elo
+        ) if white_elo is not None and black_elo is not None else None
         rhythm = classify_time_control(game.headers.get("TimeControl", "-"), incidents)
         player_elo = white_elo if is_white else black_elo
 
@@ -653,7 +664,8 @@ def analyze_pgn(
         else:
             draws += 1
         results.append(outcome)
-        elo_diffs.append(elo_diff)
+        if elo_diff is not None:
+            elo_diffs.append(elo_diff)
 
         color_name = "Blancas" if is_white else "Negras"
         if is_white:
@@ -686,7 +698,7 @@ def analyze_pgn(
             {"victoria": "victorias", "derrota": "derrotas", "tabla": "tablas"}[outcome]
         ] += 1
 
-        if date_value is not None:
+        if date_value is not None and player_elo is not None:
             elo_history.append({
                 "fecha": date_value.isoformat(),
                 "elo": player_elo,
@@ -856,6 +868,8 @@ def analyze_pgn(
             })
         game_analysis["posiciones_problema"] = problem_positions
         moves.append(game_analysis["jugadas_completas"])
+        if elo_diff is not None:
+            elo_moves.append(game_analysis["jugadas_completas"])
         captures += game_analysis["capturas"]
         checks += game_analysis["jaques"]
         promotions += game_analysis["coronaciones"]
@@ -920,7 +934,7 @@ def analyze_pgn(
         platform_counts.most_common(1)[0][0] if platform_counts else "otra"
     )
     elo_array = np.asarray(elo_diffs, dtype=float)
-    move_array = np.asarray(moves, dtype=float)
+    move_array = np.asarray(elo_moves, dtype=float)
     correlation = 0.0
     if elo_array.size >= 2 and move_array.size >= 2:
         if np.std(elo_array) > 0 and np.std(move_array) > 0:
@@ -986,7 +1000,7 @@ def analyze_pgn(
     elo_rhythm_report = {}
     for rhythm_name, history in elo_by_rhythm.items():
         history.sort(key=lambda item: item["fecha"])
-        values = [item["elo"] for item in history if item["elo"] > 0]
+        values = [item["elo"] for item in history]
         elo_rhythm_report[rhythm_name] = {
             "partidas": len(history),
             "elo_inicial": values[0] if values else None,

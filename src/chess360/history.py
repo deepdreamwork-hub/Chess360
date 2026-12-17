@@ -5,9 +5,20 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime
 from hashlib import sha256
+from math import isfinite
 from typing import Any
 
 from .metrics import add_percentages
+
+
+def _valid_elo(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        elo = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return elo if isfinite(elo) and elo > 0 else None
 
 
 def game_fingerprint(game: Any) -> str:
@@ -88,11 +99,14 @@ def compare_periods(
         losses = sum(game.get("resultado") == "derrota" for game in games)
         draws = sum(game.get("resultado") == "tabla" for game in games)
         total = len(games)
-        ratings = [
-            (game.get("fecha_local") or game.get("fecha_argentina"), game["elo_jugador"])
-            for game in games
-            if game.get("elo_jugador") is not None
-        ]
+        ratings = []
+        for game in games:
+            elo = _valid_elo(game.get("elo_jugador"))
+            if elo is not None:
+                ratings.append((
+                    game.get("fecha_local") or game.get("fecha_argentina"),
+                    elo,
+                ))
         ratings.sort(key=lambda item: item[0])
         first_rating = ratings[0][1] if ratings else None
         last_rating = ratings[-1][1] if ratings else None
@@ -225,13 +239,19 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         )
         finals.setdefault(category, Counter())[outcome] += 1
         game_date = game.get("fecha_local") or game.get("fecha_argentina")
-        if game_date:
-            elo_history.append({
-                "fecha": game_date,
-                "elo": game.get("elo_jugador"),
-                "resultado": outcome,
-                "ritmo": rhythm,
-            })
+        elo = _valid_elo(game.get("elo_jugador"))
+        if game_date and elo is not None:
+            try:
+                datetime.fromisoformat(game_date)
+            except (TypeError, ValueError):
+                pass
+            else:
+                elo_history.append({
+                    "fecha": game_date,
+                    "elo": elo,
+                    "resultado": outcome,
+                    "ritmo": rhythm,
+                })
         problems.extend(game.get("posiciones_problema", []))
 
     def category_rows(source: dict[str, Counter]) -> dict[str, dict[str, Any]]:

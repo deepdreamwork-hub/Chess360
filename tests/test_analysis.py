@@ -655,6 +655,142 @@ def test_merge_reports_deduplicates_games():
     assert merged["por_color"]["Blancas"]["victorias_pct"] == 100.0
 
 
+def test_missing_and_partial_elo_are_excluded_from_rating_reports(tmp_path):
+    from src.chess360.analysis import filter_report
+    from src.chess360.history import merge_reports
+
+    pgn_path = tmp_path / "mixed-elo.pgn"
+    games = [
+        (
+            '[WhiteElo "1500"]\n[BlackElo "1480"]\n'
+            "[Date \"2026.01.01\"]\n"
+            "1. e4 e5 2. Nf3 Nc6 1-0\n"
+        ),
+        (
+            '[WhiteElo "1510"]\n[BlackElo "1500"]\n'
+            "[Date \"2026.01.02\"]\n"
+            "1. d4 d5 2. c4 e6 3. Nc3 Nf6 1-0\n"
+        ),
+        (
+            '[WhiteElo "?"]\n[BlackElo "1600"]\n'
+            "[Date \"2026.01.03\"]\n"
+            "1. c4 e5 2. Nc3 Nf6 1-0\n"
+        ),
+        (
+            '[Date "2026.01.04"]\n'
+            "1. Nf3 d5 2. g3 Nf6 1-0\n"
+        ),
+    ]
+    headers = (
+        '[Event "Mixed Elo"]\n[White "Alice"]\n[Black "Bob"]\n'
+        '[Result "1-0"]\n[TimeControl "300+0"]\n'
+        '[UTCDate "2026.01.01"]\n[UTCTime "12:00:00"]\n'
+    )
+    pgn_path.write_text(
+        "\n\n".join(headers + game for game in games),
+        encoding="utf-8",
+    )
+
+    report = analyze_pgn(pgn_path, "Alice", timezone_name="UTC")
+
+    assert [game["elo_jugador"] for game in report["partidas"]] == [
+        1500.0, 1510.0, None, None,
+    ]
+    assert [item["elo"] for item in report["evolucion_elo"]] == [
+        1500.0, 1510.0,
+    ]
+    assert report["elo"]["n"] == 2
+    assert report["elo"]["promedio"] == 15.0
+    assert -1 <= report["correlacion_elo_duracion"] <= 1
+    assert all(
+        item["elo"] not in (None, 0.0)
+        for rhythm in report["elo_por_ritmo"].values()
+        for item in rhythm["historial"]
+    )
+
+    legacy_zero = {
+        **report["partidas"][0],
+        "huella": "legacy-zero",
+        "fecha_local": "2026-01-05T12:00:00",
+        "elo_jugador": 0.0,
+    }
+    report_with_legacy_zero = {
+        **report,
+        "partidas": [*report["partidas"], legacy_zero],
+    }
+    filtered = filter_report(
+        report_with_legacy_zero, None, None, "Todos", "Todos",
+    )
+    assert all(
+        item["elo"] not in (None, 0.0)
+        for rhythm in filtered["elo_por_ritmo"].values()
+        for item in rhythm["historial"]
+    )
+
+    merged = merge_reports([report_with_legacy_zero])
+    assert [item["elo"] for item in merged["evolucion_elo"]] == [
+        1500.0, 1510.0,
+    ]
+
+
+def test_invalid_elo_values_are_missing(tmp_path):
+    invalid_values = ["", "?", "-", "not-a-number", "0", "-100", "NaN", "inf"]
+    pgn_path = tmp_path / "invalid-elo.pgn"
+    pgn = []
+    for index, value in enumerate(invalid_values, start=1):
+        pgn.append(
+            '[Event "Invalid Elo"]\n[White "Alice"]\n[Black "Bob"]\n'
+            '[Result "1-0"]\n[TimeControl "300+0"]\n'
+            f'[UTCDate "2026.01.{index:02}"]\n'
+            f'[WhiteElo "{value}"]\n[BlackElo "1600"]\n\n'
+            "1. e4 e5 1-0\n"
+        )
+    pgn_path.write_text("\n\n".join(pgn), encoding="utf-8")
+
+    report = analyze_pgn(pgn_path, "Alice", timezone_name="UTC")
+
+    assert len(report["partidas"]) == len(invalid_values)
+    assert all(game["elo_jugador"] is None for game in report["partidas"])
+    assert report["elo"]["n"] == 0
+    assert report["evolucion_elo"] == []
+    assert report["elo_por_ritmo"] == {}
+
+
+def test_compare_periods_ignores_missing_and_legacy_zero_elo():
+    from datetime import date
+    from src.chess360.history import compare_periods
+
+    report = {
+        "partidas": [
+            {"fecha_local": "2026-01-01T10:00:00", "resultado": "victoria",
+             "elo_jugador": 0.0},
+            {"fecha_local": "2026-01-02T10:00:00", "resultado": "victoria",
+             "elo_jugador": 1300.0},
+            {"fecha_local": "2026-01-03T10:00:00", "resultado": "derrota",
+             "elo_jugador": None},
+            {"fecha_local": "2026-01-04T10:00:00", "resultado": "tabla",
+             "elo_jugador": 1320.0},
+            {"fecha_local": "2026-02-01T10:00:00", "resultado": "victoria",
+             "elo_jugador": 0.0},
+        ],
+    }
+
+    result = compare_periods(
+        report,
+        date(2026, 1, 1),
+        date(2026, 1, 31),
+        date(2026, 2, 1),
+        date(2026, 2, 28),
+    )
+
+    assert result["periodos"][0]["elo_inicial"] == 1300.0
+    assert result["periodos"][0]["elo_final"] == 1320.0
+    assert result["periodos"][0]["variacion_elo"] == 20.0
+    assert result["periodos"][1]["elo_inicial"] is None
+    assert result["periodos"][1]["variacion_elo"] is None
+    assert result["diferencias"]["variacion_elo_puntos"] is None
+
+
 def test_study_recommendations_and_pgn():
     from src.chess360.study import recommend_study, study_pgn
 
