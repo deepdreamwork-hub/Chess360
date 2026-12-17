@@ -30,25 +30,40 @@ def _http_get(url: str, accept: str = "application/json") -> bytes:
             "User-Agent": "Chess360/1.0 (+local chess analysis)",
         },
     )
+    retryable_http_codes = {429, 500, 502, 503, 504}
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in retryable_http_codes or attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+        except (TimeoutError, socket.timeout):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
         except (urllib.error.URLError, socket.gaierror) as exc:
             reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             is_temporary_dns_error = (
                 isinstance(reason, socket.gaierror)
                 and reason.errno == socket.EAI_AGAIN
             )
-            if not is_temporary_dns_error:
-                raise
-            if attempt == 2:
-                raise RuntimeError(
-                    "No se pudo resolver el servidor de la API tras 3 intentos; "
-                    "comprueba la conexión o el DNS. Este error no confirma que "
-                    "el usuario sea inválido."
-                ) from exc
-            time.sleep(0.5 * (attempt + 1))
+            if is_temporary_dns_error:
+                if attempt == 2:
+                    raise RuntimeError(
+                        "No se pudo resolver el servidor de la API tras 3 intentos; "
+                        "comprueba la conexión o el DNS. Este error no confirma que "
+                        "el usuario sea inválido."
+                    ) from exc
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                if attempt == 2:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise
     raise RuntimeError("No se pudo completar la solicitud HTTP.")
 
 
@@ -268,10 +283,32 @@ def download_chesscom(
     for url in selected:
         try:
             pgn = _http_get(url + "/pgn", "application/x-chess-pgn")
+            stripped_pgn = pgn.lstrip().lower()
+            if stripped_pgn.startswith(b"<!doctype html") or stripped_pgn.startswith(
+                b"<html"
+            ):
+                raise RuntimeError(
+                    "Chess.com devolvió una respuesta HTML en vez de PGN"
+                )
             if pgn.strip():
                 blocks.append(pgn.rstrip())
         except Exception as exc:
+            if blocks:
+                partial_output = destination / (
+                    f"chesscom_{username}_{stamp}_parcial.pgn"
+                )
+                partial_output.write_bytes(b"\n\n".join(blocks) + b"\n")
+                raise RuntimeError(
+                    f"Se interrumpió la descarga de Chess.com en {url}: {exc}. "
+                    f"Se conservaron las partidas obtenidas antes del corte en: "
+                    f"{partial_output}"
+                ) from exc
             raise RuntimeError(f"Error descargando Chess.com {url}: {exc}") from exc
+    if not blocks:
+        raise RuntimeError(
+            f"Chess.com no devolvió partidas para '{username}' "
+            "en los archivos mensuales seleccionados"
+        )
     output.write_bytes(b"\n\n".join(blocks) + b"\n")
     return output
 

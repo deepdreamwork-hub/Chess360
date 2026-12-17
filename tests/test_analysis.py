@@ -248,6 +248,38 @@ def test_corrupt_game_does_not_stop_pgn(tmp_path):
     assert report["partidas"][0]["posiciones_fen"]
 
 
+def test_base_fixture_reports_expected_games_rhythms_and_clocks():
+    from pathlib import Path
+
+    pgn = Path(__file__).parent / "fixtures" / "corpus_base.pgn"
+    report = analyze_pgn(pgn, "Alice", timezone_name="UTC")
+
+    assert report["partidas_totales"] == 3
+    assert report["victorias"] == 1
+    assert report["derrotas"] == 1
+    assert report["tablas"] == 1
+    assert report["efectividad_pct"] == 50.0
+    assert {
+        rhythm: report["por_ritmo"][rhythm]["partidas"]
+        for rhythm in ("blitz", "rapida", "clasica")
+    } == {"blitz": 1, "rapida": 1, "clasica": 1}
+    assert report["partidas_descartadas_total"] == 1
+    assert report["partidas_descartadas"][0]["motivo"] == "partida_abortada"
+    assert report["partidas"][0]["reloj_final_seg"] == 299
+    assert report["partidas"][1]["reloj_final_seg"] is None
+
+
+def test_error_fixture_keeps_usable_games_and_reports_parse_error():
+    from pathlib import Path
+
+    pgn = Path(__file__).parent / "fixtures" / "corpus_errores.pgn"
+    report = analyze_pgn(pgn, "Alice", timezone_name="UTC")
+
+    assert report["partidas_totales"] == 3
+    assert report["partidas"][1]["plies"] == 4
+    assert any("illegal san" in incident for incident in report["incidencias"])
+
+
 def test_percentages_by_color_and_rhythm():
     result = add_percentages({
         "Blancas": {"partidas": 4, "victorias": 2, "derrotas": 1, "tablas": 1},
@@ -1000,6 +1032,186 @@ def test_lichess_empty_download_does_not_leave_an_empty_pgn(monkeypatch, tmp_pat
         raise AssertionError("Se esperaba RuntimeError para una descarga vacía")
 
     assert list(tmp_path.glob("*.pgn")) == []
+
+
+def test_chesscom_empty_download_does_not_leave_an_empty_pgn(monkeypatch, tmp_path):
+    import json
+    from datetime import datetime
+    from src.chess360 import downloader
+
+    archive_url = (
+        "https://api.chess.com/pub/player/alice/games/archives"
+    )
+    archives = {
+        "archives": [
+            "https://api.chess.com/pub/player/alice/games/2026/1",
+            "https://api.chess.com/pub/player/alice/games/2026/2",
+        ]
+    }
+
+    def fake_http_get(url, accept="application/json"):
+        if url == archive_url:
+            return json.dumps(archives).encode()
+        return b""
+
+    monkeypatch.setattr(downloader, "_http_get", fake_http_get)
+
+    try:
+        downloader.download_chesscom(
+            "alice", tmp_path, datetime(2026, 1, 1), datetime(2026, 2, 1)
+        )
+    except RuntimeError as exc:
+        assert "no devolvió partidas" in str(exc)
+    else:
+        raise AssertionError("Se esperaba RuntimeError para una descarga vacía")
+
+    assert list(tmp_path.glob("*.pgn")) == []
+
+
+def test_chesscom_interruption_preserves_downloaded_games_in_partial_file(
+    monkeypatch, tmp_path
+):
+    import json
+    from datetime import datetime
+    from src.chess360 import downloader
+
+    archive_url = (
+        "https://api.chess.com/pub/player/alice/games/archives"
+    )
+    first_month = "https://api.chess.com/pub/player/alice/games/2026/1"
+    second_month = "https://api.chess.com/pub/player/alice/games/2026/2"
+    first_pgn = b'[Event "January"]\n\n1. e4 e5 1-0\n'
+    archives = {"archives": [first_month, second_month]}
+
+    def fake_http_get(url, accept="application/json"):
+        if url == archive_url:
+            return json.dumps(archives).encode()
+        if url == first_month + "/pgn":
+            return first_pgn
+        raise RuntimeError("fallo simulado al descargar febrero")
+
+    monkeypatch.setattr(downloader, "_http_get", fake_http_get)
+
+    try:
+        downloader.download_chesscom(
+            "alice", tmp_path, datetime(2026, 1, 1), datetime(2026, 2, 1)
+        )
+    except RuntimeError as exc:
+        assert "corte" in str(exc).lower()
+        assert "febrero" in str(exc)
+        assert "_parcial.pgn" in str(exc)
+    else:
+        raise AssertionError("Se esperaba RuntimeError por la interrupción")
+
+    partial_files = list(tmp_path.glob("*_parcial.pgn"))
+    assert len(partial_files) == 1
+    assert partial_files[0].read_bytes() == first_pgn
+
+
+def test_chesscom_rejects_html_response(monkeypatch, tmp_path):
+    import json
+    from datetime import datetime
+    from src.chess360 import downloader
+
+    archive_url = (
+        "https://api.chess.com/pub/player/alice/games/archives"
+    )
+    archives = {
+        "archives": ["https://api.chess.com/pub/player/alice/games/2026/1"]
+    }
+
+    def fake_http_get(url, accept="application/json"):
+        if url == archive_url:
+            return json.dumps(archives).encode()
+        return b"<!DOCTYPE html><html><body>Unexpected</body></html>"
+
+    monkeypatch.setattr(downloader, "_http_get", fake_http_get)
+
+    try:
+        downloader.download_chesscom(
+            "alice", tmp_path, datetime(2026, 1, 1), datetime(2026, 1, 1)
+        )
+    except RuntimeError as exc:
+        assert "HTML" in str(exc)
+    else:
+        raise AssertionError("Se esperaba RuntimeError para una respuesta HTML")
+
+    assert list(tmp_path.glob("*.pgn")) == []
+
+
+def test_http_get_retries_transient_http_errors(monkeypatch):
+    import io
+    import urllib.error
+    from src.chess360 import downloader
+
+    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
+
+    for status_code in (429, 503):
+        attempts = 0
+
+        def fake_urlopen(request, timeout):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    status_code,
+                    "Temporary HTTP failure",
+                    {},
+                    None,
+                )
+            return io.BytesIO(b"ok")
+
+        monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+
+        assert downloader._http_get("https://example.test") == b"ok"
+        assert attempts == 3
+
+
+def test_http_get_retries_timeout(monkeypatch):
+    import io
+    from src.chess360 import downloader
+
+    attempts = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("request timed out")
+        return io.BytesIO(b"ok")
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
+
+    assert downloader._http_get("https://example.test") == b"ok"
+    assert attempts == 2
+
+
+def test_http_get_does_not_retry_not_found(monkeypatch):
+    import urllib.error
+    from src.chess360 import downloader
+
+    attempts = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        raise urllib.error.HTTPError(
+            request.full_url, 404, "Not Found", {}, None
+        )
+
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
+
+    try:
+        downloader._http_get("https://example.test")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
+    else:
+        raise AssertionError("Se esperaba HTTPError 404")
+
+    assert attempts == 1
 
 
 def test_http_get_retries_transient_dns_failure(monkeypatch):

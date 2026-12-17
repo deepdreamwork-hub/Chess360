@@ -580,7 +580,6 @@ def analyze_pgn(
     for game, load_incident in iter_games(path):
         if load_incident is not None:
             incidents.append(load_incident)
-            continue
         if game is None:
             continue
         game_number += 1

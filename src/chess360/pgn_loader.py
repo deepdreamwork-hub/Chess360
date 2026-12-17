@@ -29,4 +29,8 @@ def iter_games(pgn_path: str | Path) -> Iterator[tuple[chess.pgn.Game | None, st
             if game is None:
                 break
             game_number += 1
-            yield game, None
+            if game.errors:
+                errors = "; ".join(str(error) for error in game.errors)
+                yield game, f"PGN partida {game_number}: error de parseo: {errors}"
+            else:
+                yield game, None
