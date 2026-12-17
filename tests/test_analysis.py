@@ -48,6 +48,85 @@ def _analyze_pgn_from_san(tmp_path, san_moves, username, white="Alice"):
     return analyze_pgn(pgn_path, username)
 
 
+def _write_tilt_games(tmp_path, games, name):
+    pgn = tmp_path / name
+    records = []
+    for game_date, end_time, result in games:
+        headers = (
+            '[Event "Live Chess"]\n'
+            '[White "Alice"]\n'
+            '[Black "Bob"]\n'
+            f'[Result "{result}"]\n'
+            '[TimeControl "180+0"]\n'
+            f'[Date "{game_date}"]\n'
+        )
+        if end_time is not None:
+            headers += f'[EndTime "{end_time} GMT+0000"]\n'
+        records.append(f"{headers}\n1. e4 e5 {result}\n")
+    pgn.write_text("\n".join(records), encoding="utf-8")
+    return pgn
+
+
+def test_tilt_and_current_streak_are_independent_of_pgn_order(tmp_path):
+    games = [
+        ("2026.12.10", "12:00:00", "0-1"),
+        ("2026.12.10", "12:01:00", "0-1"),
+        ("2026.12.10", "12:02:00", "1-0"),
+    ]
+    ascending = analyze_pgn(
+        _write_tilt_games(tmp_path, games, "ascending.pgn"),
+        "Alice",
+        timezone_name="UTC",
+    )
+    descending = analyze_pgn(
+        _write_tilt_games(tmp_path, reversed(games), "descending.pgn"),
+        "Alice",
+        timezone_name="UTC",
+    )
+
+    assert ascending["tilt"] == descending["tilt"]
+    assert ascending["racha_actual"] == descending["racha_actual"]
+    assert ascending["tilt"]["partidas"] == 2
+    assert ascending["racha_actual"] == 1
+
+
+def test_undated_game_does_not_interrupt_timed_tilt_sequence(tmp_path):
+    games = [
+        ("2026.12.10", "12:00:00", "0-1"),
+        ("2026.12.10", None, "1-0"),
+        ("2026.12.10", "12:01:00", "0-1"),
+    ]
+    report = analyze_pgn(
+        _write_tilt_games(tmp_path, games, "mixed-dates.pgn"),
+        "Alice",
+        timezone_name="UTC",
+    )
+
+    assert report["tilt"]["partidas"] == 1
+    assert report["tilt"]["derrotas"] == 1
+    assert report["racha_actual"] == 1
+
+
+def test_filter_report_recalculates_tilt_with_report_criteria(tmp_path):
+    from src.chess360.analysis import filter_report
+
+    games = [
+        ("2026.12.10", "12:00:00", "0-1"),
+        ("2026.12.10", "12:10:00", "0-1"),
+    ]
+    report = analyze_pgn(
+        _write_tilt_games(tmp_path, games, "filter-tilt.pgn"),
+        "Alice",
+        timezone_name="UTC",
+    )
+    report["criterio_tilt"]["racha_derrotas"] = 1
+
+    filtered = filter_report(report, None, None, "Todos", "Todos")
+
+    assert filtered["tilt"]["partidas"] == 1
+    assert filtered["tilt"]["derrotas"] == 1
+
+
 def test_filter_report_preserves_repertoire_deviation_for_all_filters(tmp_path):
     from app import _filter_report
 

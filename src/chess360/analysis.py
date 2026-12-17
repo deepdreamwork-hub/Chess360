@@ -48,6 +48,88 @@ def _game_local_date(game: dict[str, Any]) -> str | None:
     return game.get("fecha_local") or game.get("fecha_argentina")
 
 
+def _game_datetime(game: dict[str, Any]) -> datetime | None:
+    value = game.get("date_value")
+    if isinstance(value, datetime):
+        return value
+    raw_date = game.get("fecha_local")
+    if not raw_date:
+        return None
+    try:
+        return datetime.fromisoformat(raw_date)
+    except (TypeError, ValueError):
+        return None
+
+
+def _chronological_games(
+    games: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    indexed = [
+        (_game_datetime(game), index, game)
+        for index, game in enumerate(games)
+    ]
+    indexed.sort(
+        key=lambda item: (
+            item[0] is None,
+            item[0] or datetime.max,
+            item[1],
+        )
+    )
+    return [game for _, _, game in indexed]
+
+
+def _calculate_tilt(
+    games: Iterable[dict[str, Any]],
+    window_minutes: int,
+    streak_threshold: int,
+) -> dict[str, Any]:
+    tilt_games = tilt_wins = tilt_losses = tilt_draws = 0
+    previous_loss_at: datetime | None = None
+    consecutive_losses = 0
+    processing_undated = False
+
+    for game in _chronological_games(games):
+        date_value = _game_datetime(game)
+        if date_value is None and not processing_undated:
+            previous_loss_at = None
+            consecutive_losses = 0
+            processing_undated = True
+
+        outcome = game["resultado"]
+        in_tilt_window = False
+        if previous_loss_at is not None and date_value is not None:
+            elapsed = (date_value - previous_loss_at).total_seconds()
+            in_tilt_window = 0 <= elapsed <= window_minutes * 60
+        if in_tilt_window or consecutive_losses >= streak_threshold:
+            tilt_games += 1
+            tilt_wins += outcome == "victoria"
+            tilt_losses += outcome == "derrota"
+            tilt_draws += outcome == "tabla"
+        if outcome == "derrota":
+            previous_loss_at = date_value
+            consecutive_losses += 1
+        elif date_value is not None and previous_loss_at is not None:
+            elapsed = (date_value - previous_loss_at).total_seconds()
+            if elapsed > window_minutes * 60:
+                previous_loss_at = None
+            consecutive_losses = 0
+        else:
+            consecutive_losses = 0
+
+    report = {
+        "partidas": tilt_games,
+        "victorias": tilt_wins,
+        "derrotas": tilt_losses,
+        "tablas": tilt_draws,
+    }
+    report.update({
+        "victorias_pct": round(tilt_wins / tilt_games * 100, 2) if tilt_games else 0.0,
+        "derrotas_pct": round(tilt_losses / tilt_games * 100, 2) if tilt_games else 0.0,
+        "tablas_pct": round(tilt_draws / tilt_games * 100, 2) if tilt_games else 0.0,
+    })
+    return report
+
+
 def _parse_elo(value: Any) -> float | None:
     if value is None:
         return None
@@ -86,6 +168,12 @@ def filter_report(
     losses = sum(game["resultado"] == "derrota" for game in filtered)
     draws = sum(game["resultado"] == "tabla" for game in filtered)
     total = len(filtered)
+    tilt_criteria = report.get("criterio_tilt", {})
+    tilt = _calculate_tilt(
+        filtered,
+        tilt_criteria.get("ventana_minutos", 3),
+        tilt_criteria.get("racha_derrotas", 2),
+    )
 
     def category_counts(field: str, values: list[str]) -> dict[str, dict[str, Any]]:
         output = {}
@@ -241,6 +329,7 @@ def filter_report(
         "rendimiento_opening": opening_report,
         "repertorio": repertoire,
         "mapa_calor": heatmap,
+        "tilt": tilt,
         "posiciones_problema": problem_positions,
         "puntos_quiebre_motor": [
             item
@@ -560,13 +649,8 @@ def analyze_pgn(
     heatmap: dict[str, dict[str, int]] = {}
     endgame_results: dict[str, dict[str, int]] = {}
     time_by_rhythm: dict[str, dict[str, list[float]]] = {}
-    tilt_games = 0
-    tilt_wins = tilt_losses = tilt_draws = 0
-    previous_loss_at: datetime | None = None
-    consecutive_losses = 0
     discarded_games: list[dict[str, Any]] = []
     seen_fingerprints: set[str] = set()
-    results: list[str] = []
     games: list[dict[str, Any]] = []
     moves = []
     elo_diffs = []
@@ -663,7 +747,6 @@ def analyze_pgn(
             losses += 1
         else:
             draws += 1
-        results.append(outcome)
         if elo_diff is not None:
             elo_diffs.append(elo_diff)
 
@@ -718,27 +801,6 @@ def analyze_pgn(
             bucket["partidas"] += 1
             bucket[{"victoria": "victorias", "derrota": "derrotas",
                     "tabla": "tablas"}[outcome]] += 1
-
-        in_tilt_window = False
-        if previous_loss_at is not None and date_value is not None:
-            elapsed = (date_value - previous_loss_at).total_seconds()
-            if 0 <= elapsed <= tilt_window_minutes * 60:
-                in_tilt_window = True
-        if in_tilt_window or consecutive_losses >= tilt_streak:
-            tilt_games += 1
-            tilt_wins += outcome == "victoria"
-            tilt_losses += outcome == "derrota"
-            tilt_draws += outcome == "tabla"
-        if outcome == "derrota":
-            previous_loss_at = date_value
-            consecutive_losses += 1
-        elif date_value is not None and previous_loss_at is not None:
-            elapsed = (date_value - previous_loss_at).total_seconds()
-            if elapsed > tilt_window_minutes * 60:
-                previous_loss_at = None
-            consecutive_losses = 0
-        else:
-            consecutive_losses = 0
 
         rhythms[rhythm]["partidas"] += 1
         rhythms[rhythm][{"victoria": "victorias", "derrota": "derrotas",
@@ -940,7 +1002,11 @@ def analyze_pgn(
         if np.std(elo_array) > 0 and np.std(move_array) > 0:
             correlation = float(np.corrcoef(elo_array, move_array)[0, 1])
 
-    streak = moving_effectiveness(results, moving_window)
+    ordered_games = _chronological_games(games)
+    streak = moving_effectiveness(
+        (game["resultado"] for game in ordered_games),
+        moving_window,
+    )
     elo_history.sort(key=lambda item: item["fecha"])
     eco_report = []
     for code, counts in eco_results.items():
@@ -958,17 +1024,11 @@ def analyze_pgn(
         opening_report.append({"nombre": name, **row})
     opening_report.sort(key=lambda item: item["partidas"], reverse=True)
 
-    tilt_report = {
-        "partidas": tilt_games,
-        "victorias": tilt_wins,
-        "derrotas": tilt_losses,
-        "tablas": tilt_draws,
-    }
-    tilt_report.update({
-        "victorias_pct": round(tilt_wins / tilt_games * 100, 2) if tilt_games else 0.0,
-        "derrotas_pct": round(tilt_losses / tilt_games * 100, 2) if tilt_games else 0.0,
-        "tablas_pct": round(tilt_draws / tilt_games * 100, 2) if tilt_games else 0.0,
-    })
+    tilt_report = _calculate_tilt(
+        games,
+        tilt_window_minutes,
+        tilt_streak,
+    )
 
     endgame_report = []
     for category, counts in endgame_results.items():
