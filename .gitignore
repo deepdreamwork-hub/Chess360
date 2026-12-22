@@ -5,6 +5,8 @@ __pycache__/
 **/*.py[cod]
 output/
 data/
+*.db
+*.sqlite*
 .venv/
 *.egg-info/
 .streamlit/secrets.toml

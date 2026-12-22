@@ -1,3 +1,5 @@
+import io
+
 from src.chess360.analysis import (
     analyze_pgn,
     classify_time_control,
@@ -1246,6 +1248,161 @@ def test_merge_reports_deduplicates_games():
     assert merged["partidas_totales"] == 1
     assert merged["duplicadas_omitidas"] == 1
     assert merged["por_color"]["Blancas"]["victorias_pct"] == 100.0
+
+
+def test_distinct_games_with_same_opening_are_not_deduplicated(tmp_path):
+    from src.chess360.history import game_fingerprint
+
+    common_headers = (
+        '[Event "Friendly"]\n'
+        '[White "Alice"]\n'
+        '[Black "Bob"]\n'
+        '[Result "1-0"]\n'
+        '[Date "2026.12.22"]\n'
+    )
+    shared_opening = "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 "
+    first = (
+        common_headers + "\n" + shared_opening
+        + "5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 1-0\n"
+    )
+    second = (
+        common_headers + "\n" + shared_opening
+        + "5. d3 Be7 6. O-O b5 7. Bb3 d6 8. c3 O-O 1-0\n"
+    )
+    pgn_path = tmp_path / "different-games-same-opening.pgn"
+    pgn_path.write_text(first + "\n" + second, encoding="utf-8")
+    games = [
+        chess.pgn.read_game(io.StringIO(record))
+        for record in (first, second)
+    ]
+
+    assert game_fingerprint(games[0]) != game_fingerprint(games[1])
+    assert analyze_pgn(pgn_path, "Alice")["partidas_totales"] == 2
+
+
+def test_fingerprint_ignores_comments_and_normalizes_identity_headers():
+    from src.chess360.history import game_fingerprint
+
+    with_comments = (
+        '[Event "Friendly"]\n[White " Alice "]\n[Black "BOB"]\n'
+        '[Result "1-0"]\n[UTCDate "2026.12.22"]\n'
+        '[EndTime "15:30:00 GMT+0000"]\n\n'
+        '1. e4 {[%clk 0:04:59]} e5 {[%clk 0:04:58]} '
+        '2. Nf3 Nc6 1-0\n'
+    )
+    without_comments = (
+        '[Event "Friendly"]\n[White "alice"]\n[Black " Bob "]\n'
+        '[Result "1-0"]\n[Date "2026.12.22"]\n'
+        '[UTCTime "15:30:00"]\n\n'
+        '1. e4 e5 2. Nf3 Nc6 1-0\n'
+    )
+    games = [
+        chess.pgn.read_game(io.StringIO(record))
+        for record in (with_comments, without_comments)
+    ]
+
+    assert game_fingerprint(games[0]) == game_fingerprint(games[1])
+
+
+def test_fingerprint_includes_initial_fen():
+    from src.chess360.history import game_fingerprint
+
+    games = []
+    for fen in (
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/8/8/8/8/8/8/R3K3 w - - 0 1",
+    ):
+        game = chess.pgn.Game()
+        game.setup(chess.Board(fen))
+        board = game.board()
+        node = game
+        for san in ("Kd2", "Kd7"):
+            move = board.parse_san(san)
+            node = node.add_variation(move)
+            board.push(move)
+        game.headers.update({
+            "White": "Alice",
+            "Black": "Bob",
+            "Result": "1-0",
+            "Date": "2026.12.22",
+        })
+        games.append(game)
+
+    assert game_fingerprint(games[0]) != game_fingerprint(games[1])
+
+
+def test_fingerprint_uses_round_when_no_exact_time():
+    from src.chess360.history import game_fingerprint
+
+    games = []
+    for round_number in ("1", "2"):
+        game = chess.pgn.Game()
+        game.headers.update({
+            "White": "Alice",
+            "Black": "Bob",
+            "Result": "1-0",
+            "Date": "2026.12.22",
+            "UTCTime": "??:??:??",
+            "Round": round_number,
+        })
+        games.append(game)
+
+    assert game_fingerprint(games[0]) != game_fingerprint(games[1])
+
+
+def test_extract_platform_game_id_from_lichess_game_id():
+    from src.chess360.history import extract_platform_game_id
+
+    game = chess.pgn.Game()
+    game.headers["GameId"] = "AbCd1234"
+
+    assert extract_platform_game_id(game) == ("lichess", "AbCd1234")
+
+
+def test_extract_platform_game_id_from_lichess_url():
+    from src.chess360.history import extract_platform_game_id
+
+    game = chess.pgn.Game()
+    game.headers["Site"] = "https://lichess.org/AbCd1234/black"
+
+    assert extract_platform_game_id(game) == ("lichess", "AbCd1234")
+
+
+def test_extract_platform_game_id_excludes_lichess_studies():
+    from src.chess360.history import extract_platform_game_id
+
+    for section in ("study", "broadcast", "training"):
+        game = chess.pgn.Game()
+        game.headers["Site"] = f"https://lichess.org/{section}/AbCd1234"
+        assert extract_platform_game_id(game) == (None, None)
+
+
+def test_extract_platform_game_id_from_chesscom_link():
+    from src.chess360.history import extract_platform_game_id
+
+    game = chess.pgn.Game()
+    game.headers["Link"] = "https://www.chess.com/game/live/1234567890"
+
+    assert extract_platform_game_id(game) == ("chess.com", "1234567890")
+
+
+def test_extract_platform_game_id_from_chesscom_url_variants():
+    from src.chess360.history import extract_platform_game_id
+
+    for url, expected_id in (
+        ("https://www.chess.com/game/daily/2345678901", "2345678901"),
+        ("https://www.chess.com/live/game/3456789012", "3456789012"),
+        ("https://www.chess.com/daily/game/4567890123", "4567890123"),
+    ):
+        game = chess.pgn.Game()
+        game.headers["Site"] = url
+        assert extract_platform_game_id(game) == ("chess.com", expected_id)
+
+
+def test_extract_platform_game_id_for_local_pgn():
+    from src.chess360.history import extract_platform_game_id
+
+    assert extract_platform_game_id(chess.pgn.Game()) == (None, None)
 
 
 def test_final_conversion_uses_only_all_detected_endgames(tmp_path):

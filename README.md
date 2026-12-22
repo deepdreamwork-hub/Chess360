@@ -71,7 +71,19 @@ python3 main.py --usuario usuario --sitio chess.com --salida output
 python3 main.py partidas.pgn --usuario usuario --stockfish /usr/games/stockfish
 python3 main.py partidas.pgn --usuario usuario --zona-horaria America/Mexico_City
 python3 main.py --usuario usuario --sitio lichess.com --estadisticas-publicas
+python3 main.py partidas.pgn --usuario usuario --db data/chess360.db
+python3 main.py --desde-biblioteca --usuario usuario --db data/chess360.db
+python3 main.py --db data/chess360.db --backup respaldo.db
+python3 main.py --db data/chess360.db --restaurar respaldo.db
 ```
+
+Los PGN analizados se agregan a la biblioteca local de forma incremental; las
+partidas repetidas se omiten. La ruta predeterminada es `data/chess360.db` y se
+puede cambiar con `CHESS360_DB_PATH` o con `--db`. Usa `--sin-guardar` para un
+análisis puntual. En Streamlit, el origen **Biblioteca local** recupera partidas
+entre sesiones; el apartado lateral permite descargar y restaurar respaldos `.db`.
+Los nombres de usuario iguales en plataformas distintas permanecen como cuentas
+separadas. La biblioteca local no se incluye en Git.
 
 En la aplicación, selecciona la zona horaria antes de analizar. Con el informe
 cargado, puedes elegir manualmente las fechas inicial y final de cada período

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import date, datetime
 from hashlib import sha256
 from math import isfinite
 from typing import Any
+from urllib.parse import urlparse
 
 from .metrics import (
     add_percentages,
@@ -48,25 +50,107 @@ def _valid_elo(value: Any) -> float | None:
     return elo if isfinite(elo) and elo > 0 else None
 
 
+def _normalized_header(value: Any) -> str:
+    if value is None:
+        return ""
+    normalized = " ".join(str(value).split()).casefold()
+    return (
+        ""
+        if normalized in {"", "?", "??", "????", "??:??:??", "*"}
+        else normalized
+    )
+
+
+def _normalized_date(headers: Any) -> str:
+    for key in ("UTCDate", "Date"):
+        value = _normalized_header(headers.get(key)).replace("-", ".")
+        if any(character.isdigit() for character in value):
+            return value
+    return ""
+
+
+def _normalized_time(headers: Any) -> str:
+    for key in ("UTCTime", "EndTime"):
+        value = headers.get(key)
+        if value is None:
+            continue
+        match = re.match(
+            r"^\s*(\d{1,2}):(\d{2}):(\d{2})(?:\s|$)",
+            str(value),
+        )
+        if not match:
+            continue
+        hour, minute, second = (int(part) for part in match.groups())
+        if hour > 23 or minute > 59 or second > 59:
+            continue
+        return f"{hour:02d}:{minute:02d}:{second:02d}"
+    return ""
+
+
 def game_fingerprint(game: Any) -> str:
     headers = game.headers
-    first_moves = []
-    for node in game.mainline():
-        if node.move is None:
-            continue
-        first_moves.append(node.san())
-        if len(first_moves) == 8:
-            break
-    identity = "|".join([
-        headers.get("Site", ""),
-        headers.get("UTCDate", headers.get("Date", "")),
-        headers.get("UTCTime", headers.get("EndTime", "")),
-        headers.get("White", ""),
-        headers.get("Black", ""),
-        headers.get("Result", ""),
-        " ".join(first_moves),
-    ])
+    moves = [
+        node.move.uci()
+        for node in game.mainline()
+        if node.move is not None
+    ]
+    exact_time = _normalized_time(headers)
+    fen = " ".join((headers.get("FEN") or "").split())
+    identity_parts = [
+        _normalized_header(headers.get("White")),
+        _normalized_header(headers.get("Black")),
+        _normalized_header(headers.get("Result")),
+        _normalized_date(headers),
+        exact_time,
+        fen,
+        " ".join(moves),
+    ]
+    if not exact_time:
+        identity_parts.append(_normalized_header(headers.get("Round")))
+    identity = "|".join(identity_parts)
     return sha256(identity.encode("utf-8")).hexdigest()
+
+
+def extract_platform_game_id(game: Any) -> tuple[str | None, str | None]:
+    """Extrae identificadores directos y confiables de partidas online."""
+    headers = game.headers
+    lichess_id = (headers.get("GameId") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9]{8,12}", lichess_id):
+        return "lichess", lichess_id
+
+    for key in ("Link", "Site"):
+        url = (headers.get(key) or "").strip()
+        if not url:
+            continue
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.strip("/")
+
+        if host == "lichess.org" or host.endswith(".lichess.org"):
+            segments = path.split("/")
+            if any(
+                segment.lower() in {"study", "broadcast", "training"}
+                for segment in segments
+            ):
+                continue
+            if (
+                segments
+                and re.fullmatch(r"[A-Za-z0-9]{8,12}", segments[0])
+                and len(segments) <= 2
+                and (len(segments) == 1 or segments[1].lower() in {"white", "black"})
+            ):
+                return "lichess", segments[0]
+
+        if host == "chess.com" or host.endswith(".chess.com"):
+            match = re.search(
+                r"(?:^|/)(?:game/(?:live|daily)|(?:live|daily)/game)/(\d+)(?:/|$)",
+                path,
+                re.IGNORECASE,
+            )
+            if match:
+                return "chess.com", match.group(1)
+
+    return None, None
 
 
 def snapshot(report: dict[str, Any], label: str | None = None) -> dict[str, Any]:

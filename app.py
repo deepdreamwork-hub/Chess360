@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,15 @@ from src.chess360.chessground_component import chessground_board
 from src.chess360.downloader import download_history, fetch_player_stats
 from src.chess360.engine import find_stockfish
 from src.chess360.history import compare_periods, compare_snapshots, merge_reports
+from src.chess360.storage import (
+    backup_database,
+    ensure_player_account,
+    get_database_path,
+    import_pgn_file,
+    list_accounts,
+    list_games,
+    restore_database,
+)
 
 
 st.set_page_config(
@@ -164,6 +174,69 @@ def _process_bytes(
             engine_depth=engine_depth,
             timezone_name=timezone_name,
         )
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
+
+
+def _platform_key(platform: str | None) -> str:
+    if not platform:
+        return "local"
+    normalized = platform.strip().casefold()
+    return "lichess" if normalized == "lichess.com" else normalized
+
+
+def _persist_pgn_file(
+    db_path: Path,
+    pgn_path: str | Path,
+    username: str,
+    platform: str | None,
+    source: str,
+) -> dict[str, int | list[str]]:
+    platform_key = _platform_key(platform)
+    ensure_player_account(db_path, platform_key, username)
+    return import_pgn_file(
+        db_path,
+        pgn_path,
+        platform=platform_key if platform_key == "local" or source == "download" else None,
+        source=source,
+    )
+
+
+def _persist_pgn_bytes(
+    db_path: Path,
+    content: bytes,
+    username: str,
+    platform: str | None,
+    source: str,
+) -> dict[str, int | list[str]]:
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pgn", delete=False) as temp_file:
+            temp_file.write(content)
+            temp_path = temp_file.name
+        return _persist_pgn_file(
+            db_path, temp_path, username, platform, source
+        )
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
+
+
+def _backup_bytes(db_path: Path) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="chess360-backup-") as directory:
+        backup_path = Path(directory) / "chess360.db"
+        backup_database(db_path, backup_path)
+        return backup_path.read_bytes()
+
+
+def _restore_uploaded_backup(db_path: Path, content: bytes) -> None:
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_file:
+            temp_file.write(content)
+            temp_path = temp_file.name
+        restore_database(temp_path, db_path)
     finally:
         if temp_path:
             Path(temp_path).unlink(missing_ok=True)
@@ -1131,6 +1204,7 @@ def _render_study_plan(report: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    db_path = get_database_path()
     st.markdown(
         '<div class="chess360-title">♟ Chess360</div>'
         '<div class="chess360-caption">'
@@ -1168,11 +1242,42 @@ def main() -> None:
                 placeholder="/usr/games/stockfish",
             ).strip()
             engine_depth = st.slider("Profundidad del motor", 6, 20, 10)
+        with st.expander("Biblioteca local y respaldo", expanded=False):
+            st.caption(f"Base local: {db_path}")
+            if db_path.exists():
+                try:
+                    backup_content = _backup_bytes(db_path)
+                    st.download_button(
+                        "Descargar respaldo .db",
+                        data=backup_content,
+                        file_name="chess360-backup.db",
+                        mime="application/x-sqlite3",
+                    )
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    st.error(f"No se pudo crear el respaldo: {exc}")
+            else:
+                st.caption("Todavía no hay una biblioteca para respaldar.")
+            backup_file = st.file_uploader(
+                "Restaurar desde un respaldo .db",
+                type=["db", "sqlite", "sqlite3"],
+                key="restore_database_file",
+            )
+            if st.button("Restaurar respaldo", key="restore_database_button"):
+                if backup_file is None:
+                    st.error("Selecciona un archivo de respaldo .db.")
+                else:
+                    try:
+                        _restore_uploaded_backup(db_path, backup_file.getvalue())
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        st.error(f"No se pudo restaurar el respaldo: {exc}")
+                    else:
+                        st.success("Biblioteca local restaurada.")
+                        st.rerun()
 
     st.subheader("Nueva revisión")
     input_mode = st.radio(
         "Origen de partidas",
-        ["Subir archivo PGN", "Descargar del sitio"],
+        ["Subir archivo PGN", "Descargar del sitio", "Biblioteca local"],
         horizontal=True,
     )
     timezone_options = [
@@ -1192,11 +1297,16 @@ def main() -> None:
             help="Consulta la API pública; el PGN no se envía a la plataforma.",
         )
         profile_column.caption("Los PGN se procesan en este equipo.")
+    if input_mode == "Biblioteca local" and fetch_public_stats:
+        st.caption(
+            "Las estadísticas públicas se omiten al cargar la biblioteca local."
+        )
 
     content: bytes | None = None
     uploaded_files = []
     username = ""
     process_clicked = False
+    selected_account = None
 
     if input_mode == "Subir archivo PGN":
         with st.form("upload_form"):
@@ -1222,7 +1332,7 @@ def main() -> None:
                             f"'{username}' no aparece en {uploaded.name}. "
                             f"Jugadores detectados: {', '.join(detected_players)}."
                         )
-    else:
+    elif input_mode == "Descargar del sitio":
         with st.form("download_form"):
             username = st.text_input("Usuario de la plataforma").strip()
             site = st.selectbox("Sitio", ["lichess.com", "chess.com"])
@@ -1236,9 +1346,33 @@ def main() -> None:
                 "Descargar y analizar",
                 type="primary",
             )
+    else:
+        accounts = list_accounts(db_path)
+        if not accounts:
+            st.info("La biblioteca local todavía no tiene cuentas guardadas.")
+        else:
+            account_labels = {
+                (
+                    f"{account['platform']} · {account['username']} "
+                    f"({account['game_count']} partidas)"
+                ): account
+                for account in accounts
+            }
+            with st.form("library_form"):
+                selected_label = st.selectbox(
+                    "Cuenta guardada",
+                    list(account_labels),
+                )
+                process_clicked = st.form_submit_button(
+                    "Cargar análisis guardado",
+                    type="primary",
+                )
+            selected_account = account_labels[selected_label]
+            if process_clicked:
+                username = selected_account["username"]
 
     if process_clicked:
-        if not username:
+        if input_mode != "Biblioteca local" and not username:
             st.error("Indica un nombre de usuario.")
         elif timezone_name == "Selecciona una zona horaria":
             st.error("Selecciona la zona horaria del jugador antes de analizar.")
@@ -1247,6 +1381,7 @@ def main() -> None:
         else:
             try:
                 with st.spinner("Procesando PGN localmente..."):
+                    persistence_summaries = []
                     if input_mode == "Descargar del sitio":
                         if len(date_range) != 2:
                             raise ValueError("Selecciona una fecha inicial y una final.")
@@ -1286,7 +1421,20 @@ def main() -> None:
                         source_label = ", ".join(
                             uploaded.name for uploaded in uploaded_files
                         )
-                    else:
+                        if "error" not in report:
+                            persistence_summaries = [
+                                _persist_pgn_bytes(
+                                    db_path,
+                                    uploaded.getvalue(),
+                                    username,
+                                    item_report.get("plataforma_principal"),
+                                    "upload",
+                                )
+                                for uploaded, item_report in zip(
+                                    uploaded_files, reports
+                                )
+                            ]
+                    elif input_mode == "Descargar del sitio":
                         if not content:
                             raise ValueError("La descarga no devolvió contenido PGN.")
                         report = _process_bytes(
@@ -1299,8 +1447,48 @@ def main() -> None:
                             timezone_name,
                         )
                         source_label = str(pgn_path)
+                        if "error" not in report:
+                            persistence_summaries.append(
+                                _persist_pgn_file(
+                                    db_path,
+                                    pgn_path,
+                                    username,
+                                    site,
+                                    "download",
+                                )
+                            )
+                    else:
+                        if selected_account is None:
+                            raise ValueError("Selecciona una cuenta guardada.")
+                        stored_games = list_games(
+                            db_path, account_id=selected_account["id"]
+                        )
+                        if not stored_games:
+                            raise ValueError(
+                                "La cuenta seleccionada no tiene partidas guardadas."
+                            )
+                        content = "\n\n".join(
+                            game["pgn_text"] for game in stored_games
+                        ).encode("utf-8")
+                        report = _process_bytes(
+                            content,
+                            username,
+                            int(opening_plies),
+                            int(moving_window),
+                            engine_path if use_engine else None,
+                            int(engine_depth),
+                            timezone_name,
+                        )
+                        source_label = (
+                            f"Biblioteca local: {selected_account['platform']} · "
+                            f"{selected_account['username']}"
+                        )
                     profile_error = None
-                    if fetch_public_stats and "error" not in report:
+                    if (
+                        fetch_public_stats
+                        and input_mode != "Biblioteca local"
+                        and "error" not in report
+                    ):
                         platform_name = (
                             site if input_mode == "Descargar del sitio"
                             else report.get("plataforma_principal")
@@ -1322,6 +1510,19 @@ def main() -> None:
                     for incident in report.get("incidencias", []):
                         st.warning(incident)
                 else:
+                    if persistence_summaries:
+                        imported = sum(
+                            summary["imported"]
+                            for summary in persistence_summaries
+                        )
+                        duplicates = sum(
+                            summary["duplicates"]
+                            for summary in persistence_summaries
+                        )
+                        st.success(
+                            "Biblioteca local: "
+                            f"{imported} nuevas y {duplicates} duplicadas omitidas."
+                        )
                     st.session_state["chess360_report"] = report
                     st.session_state["chess360_source"] = source_label
                     st.session_state["chess360_profile_error"] = profile_error
@@ -1332,7 +1533,9 @@ def main() -> None:
 
     report = st.session_state.get("chess360_report")
     if not report:
-        st.info("Sube un PGN o indica usuario y sitio para iniciar el análisis.")
+        st.info(
+            "Sube un PGN, indica usuario y sitio, o carga partidas de la biblioteca local."
+        )
         return
 
     available_dates = [
